@@ -512,10 +512,56 @@ export namespace http {
             if (value.empty())
                 return true;
 
+            auto valid_literal = [&](std::string_view address) {
+                if (address.front() == 'v' || address.front() == 'V') {
+                    auto dot = address.find('.');
+                    return dot != address.npos && dot > 1 && dot + 1 < address.size() && std::ranges::all_of(address.substr(1, dot - 1), is_hex) &&
+                           std::ranges::all_of(address.substr(dot + 1), [&](char c) { return is_unreserved(c) || is_sub_delim(c) || c == ':'; });
+                }
+                unsigned groups = 0;
+                bool compressed = address.starts_with("::");
+                if (compressed)
+                    address.remove_prefix(2);
+                while (!address.empty()) {
+                    auto colon = address.find(':');
+                    auto group = address.substr(0, colon);
+                    if (colon == address.npos && group.contains('.')) {
+                        unsigned octets = 0;
+                        for (auto part : group | std::views::split('.')) {
+                            std::string_view digits{part.begin(), part.end()};
+                            unsigned char octet{};
+                            auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), octet);
+                            if (error != std::errc{} || end != digits.data() + digits.size() || (digits.size() > 1 && digits.front() == '0'))
+                                return false;
+                            ++octets;
+                        }
+                        if (octets != 4)
+                            return false;
+                        groups += 2;
+                        break;
+                    }
+                    if (group.empty() || group.size() > 4 || !std::ranges::all_of(group, is_hex))
+                        return false;
+                    ++groups;
+                    if (colon == address.npos)
+                        break;
+                    address.remove_prefix(colon + 1);
+                    if (address.empty())
+                        return false;
+                    if (address.front() == ':') {
+                        if (compressed)
+                            return false;
+                        compressed = true;
+                        address.remove_prefix(1);
+                    }
+                }
+                return compressed ? groups < 8 : groups == 8;
+            };
+
             // RFC 3986 §3.2.2 — IP-literal = "[" ( IPv6address / IPvFuture ) "]".
             if (value.front() == '[') {
                 auto close = value.find(']');
-                if (close == std::string_view::npos || close == 1)
+                if (close == std::string_view::npos || close == 1 || !valid_literal(value.substr(1, close - 1)))
                     return false;
                 auto rest = value.substr(close + 1);
                 if (rest.empty())
@@ -570,21 +616,13 @@ export namespace http {
             // ("user@host:port") is not part of authority-form, so '@' is rejected anywhere
             // in the target. RFC 9113 §8.3.1 — "':authority' MUST NOT include the deprecated
             // userinfo subcomponent" — the outbound H2/H3 CONNECT value has the same shape.
-            if (target.find('@') != std::string_view::npos)
-                return false;
             auto colon = target.rfind(':');
-            if (colon == std::string_view::npos || colon == 0 || colon + 1 == target.size())
+            if (colon == std::string_view::npos || !is_host_value(target))
                 return false;
-            auto host = target.substr(0, colon);
-            // A ':' inside the host portion is legal only within a bracketed IPv6 literal
-            // ("[::1]:443"); an unbracketed colon ("a:b:443") is not uri-host. The rfind
-            // port split already finds the separator after the closing bracket; a zone id
-            // ("[fe80::1%25eth0]:443") is accepted as harmless laxness.
-            if (host.find(':') != std::string_view::npos && (host.size() < 2 || host.front() != '[' || host.back() != ']'))
-                return false;
-            // RFC 3986 §3.2.3 — "port = *DIGIT" — the port has no numeric bound; any digit
-            // string is valid, however long.
-            return std::ranges::all_of(target.substr(colon + 1), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
+            auto port = target.substr(colon + 1);
+            std::uint16_t number{};
+            auto [end, error] = std::from_chars(port.data(), port.data() + port.size(), number);
+            return error == std::errc{} && end == port.data() + port.size() && number != 0;
         }
 
         [[nodiscard]] inline auto is_scheme(std::string_view scheme) -> bool {
@@ -648,15 +686,7 @@ export namespace http {
                 return {.form = target_form::authority, .authority = target};
             }
 
-            // RFC 9110 §4.1 — "partial-URI = relative-part [ \"?\" query ]" and an HTTP
-            // protocol element can allow "only the path and optional query components".
-            if (target.empty())
-                return {};
-            auto query = target.find('?');
-            auto path = query == std::string_view::npos ? target : target.substr(0, query);
-            if (path.empty())
-                return {};
-            return {.form = target_form::origin, .path = path, .path_and_query = target};
+            return {};
         }
 
         // RFC 9112 §3.2.4 — "asterisk-form = "*""; "The "asterisk-form" of request-target is
@@ -740,7 +770,7 @@ export namespace http {
         auto scheme = request_scheme(req);
         auto authority = request_authority(req);
         auto path_and_query = request_path_and_query(req);
-        if (!scheme || !authority || !path_and_query)
+        if (!scheme || !detail::is_scheme(*scheme) || !authority || authority->empty() || !detail::is_host_value(*authority) || !path_and_query)
             return std::nullopt;
 
         // RFC 9110 §7.3.1 — "The target URI is determined from the client request's
@@ -751,6 +781,8 @@ export namespace http {
         effective.append(*scheme);
         effective.append("://");
         effective.append(*authority);
+        if (path_and_query->starts_with('?'))
+            effective.push_back('/');
         effective.append(*path_and_query);
         return effective;
     }
@@ -835,7 +867,7 @@ export namespace http {
                     return std::unexpected{request_field_error::missing_scheme};
             }
 
-            if (!is_host_value(*authority))
+            if (authority->empty() || !is_host_value(*authority))
                 return std::unexpected{request_field_error::invalid_field};
             auto invalid_path = path && std::ranges::any_of(*path, [](unsigned char c) { return c <= 32 || c == 127; });
             if (req.method != method::CONNECT && (!is_scheme(*scheme) || invalid_path))

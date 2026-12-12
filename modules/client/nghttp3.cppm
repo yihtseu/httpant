@@ -4,6 +4,7 @@ import httpant.dependencies.nghttp3;
 import std;
 import :trait;
 import :message;
+import :session.core;
 import :error;
 import :session.nghttp3;
 import :serialize.nghttp3;
@@ -49,6 +50,7 @@ export namespace http::v3 {
                 throw usage_error(std::string{"http/3: "} + std::string{http::detail::request_field_error_name(fields.error())});
 
             detail::check_outbound_field_section(ctx_, *fields);
+            auto length = http::detail::measure_body(req.fields, body, req.method == method::TRACE);
 
             // RFC 9114 §4.1 — the request stream is opened through the factory with
             // an explicit direction; the identity is consumed by the H3 layer and
@@ -58,13 +60,14 @@ export namespace http::v3 {
             auto stream_id = detail::to_stream_id(stream.identifier());
             auto shared_stream = std::make_shared<typename S::stream_type>(std::move(stream));
             open_streams_[stream_id] = shared_stream;
-            detail::exchange_registration guard{ctx_, conn_.get(), stream_id, &open_streams_};
+            detail::exchange_registration guard{ctx_, conn_.get(), stream_id, open_streams_};
 
             auto sd = std::make_shared<detail::stream_data<Queue>>();
             sd->core.id = stream_id;
             ctx_.core.streams[stream_id] = sd;
 
             auto outbound_body = std::make_shared<detail::outbound_body_state<Queue>>();
+            outbound_body->length = length;
             co_await detail::fill_outbound_body(body, *outbound_body);
             if (ctx_.core.connection_error)
                 std::rethrow_exception(ctx_.core.connection_error);
@@ -79,7 +82,6 @@ export namespace http::v3 {
 
             co_await detail::pump_outbound_body(body, *outbound_body, stream_id, conn_.get(), runtime_);
             ctx_.core.outbound_bodies.erase(stream_id);
-            guard.disarm();
 
             if (!sd->core.aborted)
                 runtime_.read(shared_stream, false);
@@ -120,6 +122,7 @@ export namespace http::v3 {
                 .reason = {},
                 .fields = std::move(sd->core.decoded.regular),
             };
+            guard.disarm();
             co_return http::received<http::response, body_reader<S, Queue>>{
                 .head = std::move(head),
                 .body = body_reader<S, Queue>{sd, shared_stream, ctx_},

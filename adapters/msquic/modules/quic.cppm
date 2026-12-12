@@ -124,11 +124,19 @@ export namespace http::quic {
             http::queues::buffer<std::vector<std::byte>, Local> input;
             http::queues::buffer<std::shared_ptr<transmission>, Local> output;
             std::size_t input_offset = 0;
+            std::uint64_t send_window = 0, outstanding = 0;
             std::uint64_t received = 0, consumed = 0, pending_receive = 0;
             std::optional<std::uint64_t> read_error, write_error;
             QUIC_STATUS start_status = QUIC_STATUS_SUCCESS;
             bool started = false, eof = false, fin_queued = false, fin_acked = false, send_closed = false;
             explicit stream_state(state<Queue, Local>* owner) : owner(owner) {}
+
+            void retire_writes() {
+                while (!output.empty() && output.front()->done) {
+                    outstanding -= output.front()->bytes.size();
+                    output.pop_front();
+                }
+            }
         };
 
         template <template <class> class Queue, template <class> class Local> struct state : std::enable_shared_from_this<state<Queue, Local>> {
@@ -143,6 +151,7 @@ export namespace http::quic {
                 started,
                 receive,
                 sent,
+                capacity,
                 eof,
                 read_reset,
                 write_reset,
@@ -172,14 +181,17 @@ export namespace http::quic {
             // Set from any thread when an event could not be queued for the engine; consumed
             // on the engine thread by drain(), which surfaces it as a typed connection error.
             std::atomic<bool> delivery_failed{false};
+            std::atomic<bool> shutdown_complete{false};
+            std::atomic<bool> posted{false};
             bool handshake = false, running = false, closed = false, peer_closed = false, closing = false;
             struct delivery : native_io::request {
                 std::shared_ptr<state> owner;
-                explicit delivery(std::shared_ptr<state> owner) : owner(std::move(owner)) {
+                delivery() {
                     this->required_post = true;
                     this->complete = [](native_io::request& base, std::int64_t, std::error_code error) noexcept {
-                        std::unique_ptr<delivery> self{static_cast<delivery*>(&base)};
-                        auto& owner = *self->owner;
+                        auto lifetime = std::move(static_cast<delivery&>(base).owner);
+                        auto& owner = *lifetime;
+                        owner.posted.exchange(false, std::memory_order_acq_rel);
                         try {
                             if (error)
                                 throw std::system_error(error);
@@ -192,6 +204,7 @@ export namespace http::quic {
                     };
                 }
             };
+            delivery notification;
             explicit state(io::net::basic_scheduler<Queue> scheduler) : scheduler(scheduler), changed(scheduler) {}
             ~state() {
                 if (listener)
@@ -204,26 +217,27 @@ export namespace http::quic {
                 if (configuration)
                     api.ConfigurationClose(configuration);
             }
-            void publish(record item) noexcept {
+            auto publish(record item) noexcept -> bool {
                 auto owner = this->weak_from_this().lock();
                 if (!owner)
-                    return;
-                bool queued = false;
-                try {
-                    queued = records.push(std::move(item));
-                } catch (...) {
+                    return false;
+                bool queued = item.type == kind::closed;
+                if (queued)
+                    shutdown_complete.store(true, std::memory_order_release);
+                else {
+                    try {
+                        queued = records.push(std::move(item));
+                    } catch (...) {
+                        queued = false;
+                    }
+                    if (!queued)
+                        delivery_failed.store(true, std::memory_order_release);
                 }
-                if (!queued)
-                    delivery_failed.store(true, std::memory_order_release);
-                // The post owns the callback context until the engine has consumed its records.
-                // A failed post must not take the process down: drain() turns delivery_failed
-                // into a typed connection error, closing at most this connection.
-                auto* next = new (std::nothrow) delivery{std::move(owner)};
-                if (!next) {
-                    delivery_failed.store(true, std::memory_order_release);
-                    return;
+                if (!posted.exchange(true, std::memory_order_acq_rel)) {
+                    notification.owner = std::move(owner);
+                    scheduler.engine()->start(notification);
                 }
-                scheduler.engine()->start(*next);
+                return queued;
             }
             static auto listener_event(HQUIC, void* context, QUIC_LISTENER_EVENT* event) noexcept -> QUIC_STATUS {
                 auto& self = *static_cast<state*>(context);
@@ -237,7 +251,8 @@ export namespace http::quic {
                     return QUIC_STATUS_CONNECTION_REFUSED;
                 auto handle = event->NEW_CONNECTION.Connection;
                 self.api.SetCallbackHandler(handle, reinterpret_cast<void*>(connection_event), &self);
-                self.publish({.type = kind::connection, .handle = handle});
+                if (!self.publish({.type = kind::connection, .handle = handle}))
+                    return QUIC_STATUS_CONNECTION_REFUSED;
                 return QUIC_STATUS_SUCCESS;
             }
             static auto connection_event(HQUIC, void* context, QUIC_CONNECTION_EVENT* event) noexcept -> QUIC_STATUS {
@@ -275,7 +290,8 @@ export namespace http::quic {
                     return QUIC_STATUS_SUCCESS;
                 }
                 auto incoming = item.stream;
-                self.publish(std::move(item));
+                if (!self.publish(std::move(item)) && incoming)
+                    return QUIC_STATUS_OUT_OF_MEMORY;
                 if (incoming)
                     self.api.SetCallbackHandler(incoming->handle, reinterpret_cast<void*>(stream_event), incoming.get());
                 return QUIC_STATUS_SUCCESS;
@@ -305,6 +321,10 @@ export namespace http::quic {
                         return QUIC_STATUS_OUT_OF_MEMORY;
                     }
                     break;
+                case QUIC_STREAM_EVENT_IDEAL_SEND_BUFFER_SIZE:
+                    item.type = kind::capacity;
+                    item.value = event->IDEAL_SEND_BUFFER_SIZE.ByteCount;
+                    break;
                 case QUIC_STREAM_EVENT_SEND_COMPLETE:
                     item.type = kind::sent;
                     item.tx = static_cast<transmission*>(event->SEND_COMPLETE.ClientContext);
@@ -332,7 +352,8 @@ export namespace http::quic {
                     return QUIC_STATUS_SUCCESS;
                 }
                 auto pending = item.type == kind::receive && !item.bytes.empty();
-                stream.owner->publish(std::move(item));
+                if (!stream.owner->publish(std::move(item)) && pending)
+                    return QUIC_STATUS_OUT_OF_MEMORY;
                 return pending ? QUIC_STATUS_PENDING : QUIC_STATUS_SUCCESS;
             }
             void initialize(io::net::ip::udp::endpoint local, io::net::ip::udp::endpoint remote, const std::string& name, const credentials& tls) {
@@ -365,6 +386,7 @@ export namespace http::quic {
                 port = httpant::dependencies::quic_port(address);
             }
             void drain() {
+                auto finished = shutdown_complete.load(std::memory_order_acquire);
                 record item;
                 if (delivery_failed.exchange(false, std::memory_order_acq_rel) && !failure)
                     failure = std::make_exception_ptr(std::system_error(std::make_error_code(std::errc::not_enough_memory)));
@@ -393,7 +415,6 @@ export namespace http::quic {
                             peer_closed = true;
                             break;
                         case kind::closed:
-                            closed = true;
                             break;
                         case kind::incoming: {
                             auto next = item.stream;
@@ -417,11 +438,13 @@ export namespace http::quic {
                             if (item.flag)
                                 stream->eof = true;
                             break;
+                        case kind::capacity:
+                            stream->send_window = item.value;
+                            break;
                         case kind::sent:
                             item.tx->done = true;
                             item.tx->canceled = item.flag;
-                            while (!stream->output.empty() && stream->output.front()->done)
-                                stream->output.pop_front();
+                            stream->retire_writes();
                             break;
                         case kind::eof:
                             stream->eof = true;
@@ -450,6 +473,8 @@ export namespace http::quic {
                             failure = std::current_exception();
                     }
                 }
+                if (finished)
+                    closed = true;
             }
             void release_receive(stream_type& stream) {
                 if (auto count = std::exchange(stream.pending_receive, 0); count && stream.handle)
@@ -567,8 +592,28 @@ export namespace http::quic {
             owner_->check_open();
             if (!state_->handle)
                 throw http::usage_error("quic: write on closed stream");
-            if (bytes.size() > std::numeric_limits<std::uint32_t>::max())
-                throw http::usage_error("quic: send too large");
+            if (!bytes.empty()) {
+                if (!state_->send_window) {
+                    std::uint32_t size = sizeof(state_->send_window);
+                    detail::check(owner_->api.GetParam(state_->handle, httpant::dependencies::ideal_send_buffer, &size, &state_->send_window),
+                                  "get send window");
+                }
+                while (state_->outstanding >= state_->send_window) {
+                    co_await owner_->changed.wait(stop);
+                    if (stop.stop_requested())
+                        throw http::stopped{};
+                    if (state_->write_error)
+                        throw http::stream_reset{http::application_error{*state_->write_error}};
+                    owner_->check_open();
+                    if (!state_->handle || state_->send_closed || state_->fin_queued)
+                        throw http::usage_error("quic: write on closed stream");
+                }
+                auto capacity = std::min<std::uint64_t>(state_->send_window - state_->outstanding, std::numeric_limits<std::uint32_t>::max());
+                if (bytes.size() > capacity) {
+                    bytes = bytes.first(static_cast<std::size_t>(capacity));
+                    fin = false;
+                }
+            }
             auto tx = std::make_shared<detail::transmission>();
             tx->bytes.assign(bytes.begin(), bytes.end());
             tx->fin = fin;
@@ -577,11 +622,11 @@ export namespace http::quic {
                 tx->done = true;
             else {
                 state_->output.push_back(tx);
+                state_->outstanding += bytes.size();
                 auto status = owner_->api.StreamSend(state_->handle, &tx->buffer, 1, fin ? QUIC_SEND_FLAG_FIN : QUIC_SEND_FLAG_NONE, tx.get());
                 if (httpant::dependencies::quic_failed(status)) {
                     tx->done = tx->canceled = true;
-                    while (!state_->output.empty() && state_->output.front()->done)
-                        state_->output.pop_front();
+                    state_->retire_writes();
                     detail::check(status, "send stream");
                 }
             }

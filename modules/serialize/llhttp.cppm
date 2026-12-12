@@ -49,22 +49,17 @@ export namespace http::v1 {
         // header field with an empty field value").
         if (count_headers(req.fields, "host") != 1)
             throw usage_error("http/1.1: request must carry exactly one Host header field");
-        // RFC 9112 §3.2 — "No whitespace is allowed in the request-target."
-        // request-target = origin-form / absolute-form / authority-form /
-        // asterisk-form (RFC 9110 §7.1); none of the forms admits SP/HTAB (uri-
-        // host, IP-literal, absolute-path, "*" — RFC 3986 §3.2.2 / RFC 9110
-        // §4.1), so SP/HTAB are rejected alongside the CR/LF/NUL that would
-        // inject or split header lines.
-        if (req.target.find(' ') != std::string_view::npos || req.target.find('\t') != std::string_view::npos)
-            throw usage_error("http/1.1: whitespace in outbound request target");
-        if (detail::has_crlf_nul(req.target))
-            throw usage_error("http/1.1: CR/LF/NUL in outbound request target");
-        // RFC 9112 §3.2.4 — "asterisk-form = "*""; "The 'asterisk-form' of
-        // request-target is only used for a server-wide OPTIONS request". RFC 9110
-        // §7.1 — "These forms MUST NOT be used with other methods" — an outbound
-        // asterisk-form target is only legal for OPTIONS.
         if (req.target == "*" && req.method != method::OPTIONS)
             throw usage_error("http/1.1: asterisk-form request-target requires OPTIONS");
+        if (req.target.find_first_of(" \t") != std::string_view::npos)
+            throw usage_error("http/1.1: whitespace in outbound request target");
+        auto target = http::detail::parse_target(req.target, req.method);
+        if (target.form == http::detail::target_form::malformed || (req.method == method::CONNECT && target.form != http::detail::target_form::authority) ||
+            req.target.contains('#') || std::ranges::any_of(req.target, [](unsigned char c) { return c <= 32 || c == 127; }))
+            throw usage_error("http/1.1: invalid request target");
+        if (!http::detail::is_host_value(detail::trim_ows(*find_header(req.fields, "host"))) ||
+            (target.form == http::detail::target_form::absolute && (target.authority.empty() || !http::detail::is_host_value(target.authority))))
+            throw usage_error("http/1.1: invalid host");
         // RFC 7639 §2 — "Clients include the ALPN header field in an HTTP CONNECT
         // request to indicate the application-layer protocol that a client intends
         // to use within the tunnel." ALPN has no meaning on any other request;
@@ -102,6 +97,8 @@ export namespace http::v1 {
     }
 
     inline auto serialize_head(const response& res, method request_method = method::GET) -> std::vector<std::byte> {
+        if (res.status == 101 && detail::upgrade_protocols(res.fields).empty())
+            throw usage_error("http/1.1: invalid protocol switch");
         bool tunnel = request_method == method::CONNECT && is_successful(res.status);
         bool length = find_header(res.fields, "content-length").has_value();
         bool transfer = find_header(res.fields, "transfer-encoding").has_value();

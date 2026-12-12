@@ -29,6 +29,8 @@ export namespace http::v3 {
 
         template <template <class> class Queue>
         inline auto create_connection(endpoint_role role, conn_context<Queue>& context, const configuration& config) -> connection_handle {
+            if (config.maximum_pending_bytes == 0 || config.maximum_pending_writes == 0)
+                throw usage_error("http/3: pending write limits must be positive");
             auto callbacks = make_callbacks<Queue>();
             auto settings = make_settings(config);
             nghttp3_conn* raw_connection = nullptr;
@@ -115,20 +117,21 @@ export namespace http::v3 {
             // http::stopped.
             auto close() -> http::detail::operation<void> {
                 scope_.request_stop();
+                context_.wake_writers();
                 co_await scope_.join();
                 fail_connection(context_, std::make_exception_ptr(http::stopped{}));
             }
 
-            auto flush() -> http::detail::operation<void> {
-                co_await flush_gate_.lock();
+            auto flush(std::int64_t target = -1) -> http::detail::operation<void> {
+                ++flushing_;
                 try {
-                    co_await flush_output(scope_.stop_token());
+                    co_await flush_output(target, scope_.stop_token());
                     reap_closed_streams();
                 } catch (...) {
-                    flush_gate_.unlock();
+                    finish_flush();
                     throw;
                 }
-                flush_gate_.unlock();
+                finish_flush();
             }
 
             auto shutdown() -> http::detail::operation<void> {
@@ -136,7 +139,11 @@ export namespace http::v3 {
                 check(nghttp3_conn_shutdown(connection_), "shutdown");
                 co_await flush();
                 // Closing the connection abandons unacknowledged stream data.
-                co_await http::detail::park_until{acknowledged_, [this] { return unacknowledged_ == 0; }};
+                auto drained = [this] { return flushing_ == 0 && unacknowledged_ == 0; };
+                while (!drained())
+                    co_await http::detail::park_until{acknowledged_, drained};
+                if (context_.core.connection_error)
+                    std::rethrow_exception(context_.core.connection_error);
                 if (!context_.connection_close_started) {
                     context_.connection_close_started = true;
                     // RFC 9114 §8.1 — H3_NO_ERROR indicates a graceful connection
@@ -153,7 +160,28 @@ export namespace http::v3 {
             }
 
         private:
-            auto flush_output(std::stop_token stop) -> http::detail::operation<void> {
+            void finish_flush() noexcept {
+                if (--flushing_ == 0 && unacknowledged_ == 0)
+                    acknowledged_.resume();
+            }
+
+            template <typename Ready> auto wait_for_writer(Ready ready, std::stop_token stop) -> http::detail::operation<void> {
+                auto waiter = std::make_shared<typename conn_context<Queue>::writer>();
+                context_.writers.push_back(waiter);
+                try {
+                    co_await http::detail::park_until{*waiter, ready, stop};
+                } catch (...) {
+                    std::erase(context_.writers, waiter);
+                    throw;
+                }
+            }
+
+            auto flush_output(std::int64_t target, std::stop_token stop) -> http::detail::operation<void> {
+                auto& caller = co_await current_stop_token();
+                auto idle = [&] {
+                    auto input = context_.inputs.find(target);
+                    return input == context_.inputs.end() || !input->second.writing || context_.core.connection_error || stop.stop_requested();
+                };
                 std::int64_t sid = -1;
                 int fin = 0;
                 nghttp3_vec vec[8];
@@ -177,8 +205,12 @@ export namespace http::v3 {
                                              close_connection{code}, std::format("http/3: writev_stream failed ({})", n)};
                     }
                     rethrow_callback_failure(context_);
-                    if (n == 0 && fin == 0)
-                        break;
+                    if (n == 0 && fin == 0) {
+                        if (target < 0 || idle())
+                            break;
+                        co_await wait_for_writer(idle, caller);
+                        continue;
+                    }
 
                     auto it = streams_.find(sid);
                     if (it == streams_.end())
@@ -196,58 +228,88 @@ export namespace http::v3 {
                         data.insert(data.end(), bytes.begin(), bytes.end());
                     }
 
+                    context_.inputs[sid].writing = true;
+                    nghttp3_conn_block_stream(connection_, sid);
+                    std::exception_ptr failure;
                     try {
-                        auto remaining = std::span<const std::byte>{data};
-                        // FIN is kept off the data-bearing writes. If a transport
-                        // accepts a partial write, the FIN would otherwise be delivered
-                        // before the final byte, closing the send side early. Data is
-                        // drained first, then a zero-length FIN-only write is emitted
-                        // exactly once when nghttp3 requested stream finalization.
-                        while (!remaining.empty()) {
-                            auto result = co_await stream->async_write(remaining, false, stop);
-                            co_await std::move(result.buffer_release);
-                            if (!streams_.contains(sid))
-                                break;
-                            if (result.accepted == 0)
-                                throw usage_error("transport: stream write made no progress");
-                            if (result.accepted > remaining.size())
-                                throw usage_error("transport: stream write accepted too many bytes");
-                            check(nghttp3_conn_add_write_offset(connection_, sid, static_cast<nghttp3_ssize>(result.accepted)), "add_write_offset");
-                            await_acknowledgement(sid, std::move(result.acknowledgement), result.accepted, false);
-                            remaining = remaining.subspan(result.accepted);
-                        }
-                        if (fin != 0 && streams_.contains(sid)) {
-                            // nghttp3 reports a zero-byte write offset once
-                            // the FIN has been handed to the transport.
-                            auto result = co_await stream->async_write(std::span<const std::byte>{}, true, stop);
-                            co_await std::move(result.buffer_release);
-                            if (!streams_.contains(sid))
-                                continue;
-                            if (result.accepted != 0)
-                                throw usage_error("transport: FIN-only write accepted bytes");
-                            check(nghttp3_conn_add_write_offset(connection_, sid, 0), "add_write_offset");
-                            await_acknowledgement(sid, std::move(result.acknowledgement), 0, true);
-                        }
+                        co_await write_batch(sid, *stream, data, fin != 0, sid == target ? caller : stop);
                     } catch (const http::stream_reset& reset) {
                         abandon(sid, reset);
                         if (critical(sid))
-                            std::rethrow_exception(context_.core.connection_error);
+                            failure = context_.core.connection_error;
+                    } catch (...) {
+                        if (streams_.contains(sid) || !http::detail::is_stopped(std::current_exception()))
+                            failure = std::current_exception();
                     }
+                    if (auto input = context_.inputs.find(sid); input != context_.inputs.end())
+                        input->second.writing = false;
+                    auto result = nghttp3_conn_unblock_stream(connection_, sid);
+                    if (!context_.writers.empty()) {
+                        http::detail::wake_queue<Queue> ready;
+                        {
+                            http::detail::wake_scope scope{ready};
+                            context_.wake_writers();
+                        }
+                        co_await http::detail::dispatch_wakeups{ready};
+                    }
+                    if (failure)
+                        std::rethrow_exception(failure);
+                    check(result, "unblock_stream");
                 }
             }
 
-            template <typename Acknowledgement> void await_acknowledgement(std::int64_t sid, Acknowledgement acknowledgement, std::size_t accepted, bool fin) {
-                auto write = std::make_shared<detail::acknowledgement>(accepted, fin, false);
-                context_.inputs[sid].writes.push_back(write);
-                ++unacknowledged_;
-                scope_.spawn(acknowledge(sid, std::move(acknowledgement), std::move(write)));
+            auto write_batch(std::int64_t sid, typename S::stream_type& stream, std::span<const std::byte> remaining, bool fin, std::stop_token stop)
+                -> http::detail::operation<void> {
+                auto& budget = context_.budget;
+                auto& limits = context_.local_configuration;
+                auto available = [&] {
+                    return stop.stop_requested() || context_.core.connection_error || !streams_.contains(sid) ||
+                           ((!limits.maximum_pending_writes || budget.count < *limits.maximum_pending_writes) &&
+                            (remaining.empty() || !limits.maximum_pending_bytes || budget.bytes < *limits.maximum_pending_bytes));
+                };
+                auto sender = context_.inputs[sid].writer;
+                std::stop_callback shutdown{scope_.stop_token(), [sender] { std::stop_source{sender}.request_stop(); }};
+                std::stop_callback cancelled{stop, [sender] { std::stop_source{sender}.request_stop(); }};
+                while (!remaining.empty() || fin) {
+                    while (!available())
+                        co_await wait_for_writer(available, sender.get_token());
+                    if (context_.core.connection_error)
+                        std::rethrow_exception(context_.core.connection_error);
+                    if (sender.stop_requested())
+                        throw http::stopped{};
+                    if (!streams_.contains(sid))
+                        co_return;
+                    auto batch = remaining;
+                    if (limits.maximum_pending_bytes)
+                        batch = batch.first(std::min(batch.size(), *limits.maximum_pending_bytes - budget.bytes));
+                    auto write = std::make_shared<detail::acknowledgement>(budget, batch.size(), batch.empty());
+                    auto result = co_await stream.async_write(batch, write->fin, sender.get_token());
+                    co_await std::move(result.buffer_release);
+                    if (!streams_.contains(sid))
+                        co_return;
+                    if (!write->fin && result.accepted == 0)
+                        throw usage_error("transport: stream write made no progress");
+                    if (result.accepted > batch.size())
+                        throw usage_error("transport: stream write accepted too many bytes");
+                    budget.bytes -= write->size - result.accepted;
+                    write->size = result.accepted;
+                    check(nghttp3_conn_add_write_offset(connection_, sid, result.accepted), "add_write_offset");
+                    context_.inputs[sid].writes.push_back(write);
+                    ++unacknowledged_;
+                    scope_.spawn(acknowledge(sid, std::move(result.acknowledgement), std::move(write), sender));
+                    if (batch.empty())
+                        co_return;
+                    remaining = remaining.subspan(result.accepted);
+                }
             }
 
             // A FIN acknowledgement completes the stream's sending side; shutdown
             // waits for every acknowledgement before closing the connection.
             template <typename Acknowledgement>
-            auto acknowledge(std::int64_t sid, Acknowledgement acknowledgement, std::shared_ptr<detail::acknowledgement> write)
+            auto acknowledge(std::int64_t sid, Acknowledgement acknowledgement, std::shared_ptr<detail::acknowledgement> write, std::stop_source sender)
                 -> http::detail::operation<void> {
+                std::stop_callback shutdown{scope_.stop_token(), [sender] { std::stop_source{sender}.request_stop(); }};
+                http::detail::wake_queue<Queue> ready;
                 try {
                     auto acknowledged = co_await std::move(acknowledgement);
                     if (acknowledged != write->size)
@@ -267,7 +329,7 @@ export namespace http::v3 {
                     }
                     if (fin) {
                         {
-                            http::detail::wake_scope scope{wakeups_};
+                            http::detail::wake_scope scope{ready};
                             context_.inputs[sid].fin_acknowledged = true;
                             if (auto it = context_.core.outbound_bodies.find(sid); it != context_.core.outbound_bodies.end()) {
                                 it->second->fin_acknowledged = true;
@@ -275,16 +337,22 @@ export namespace http::v3 {
                             }
                             close_finished_stream(context_, connection_, sid);
                         }
-                        co_await http::detail::dispatch_wakeups{wakeups_};
+                        co_await http::detail::dispatch_wakeups{ready};
                         reap_closed_streams();
                     }
                 } catch (const http::stream_reset& reset) {
                     abandon(sid, reset);
                 } catch (...) {
-                    if (!scope_.stop_requested())
+                    if (!sender.stop_requested() && !scope_.stop_requested() && streams_.contains(sid))
                         fail_connection(context_, std::current_exception());
                 }
-                if (--unacknowledged_ == 0)
+                write.reset();
+                {
+                    http::detail::wake_scope scope{ready};
+                    context_.wake_writers();
+                }
+                co_await http::detail::dispatch_wakeups{ready};
+                if (--unacknowledged_ == 0 && flushing_ == 0)
                     acknowledged_.resume();
             }
 
@@ -314,7 +382,11 @@ export namespace http::v3 {
                     return;
                 if (nghttp3_conn_close_stream(connection_, sid, reset.error_code.value) != 0 || context_.core.outbound_bodies.contains(sid))
                     mark_stream_closed(context_, sid, reset.error_code.value);
-                context_.inputs.erase(sid);
+                auto input = context_.inputs.extract(sid);
+                if (!input.empty())
+                    input.mapped().writer.request_stop();
+                input = {};
+                context_.wake_writers();
             }
 
             auto accept_loop() -> http::detail::operation<void> {
@@ -345,7 +417,7 @@ export namespace http::v3 {
                     failure = std::current_exception();
                 }
 
-                if (scope_.stop_requested())
+                if (scope_.stop_requested() || (!streams_.contains(stream_id) && http::detail::is_stopped(failure)))
                     co_return;
 
                 if (auto code = reset_code(failure)) {
@@ -406,6 +478,8 @@ export namespace http::v3 {
             auto read_stream(stream_pointer stream, bool peer_initiated) -> http::detail::operation<void> {
                 auto stream_id = to_stream_id(stream->identifier());
                 auto unidirectional = peer_initiated ? accepted_stream_is_unidirectional(context_, connection_, stream->access()) : false;
+                auto reader = context_.inputs[stream_id].reader;
+                std::stop_callback cancel{scope_.stop_token(), [&reader] { reader.request_stop(); }};
                 std::array<std::byte, io_buffer_size> buffer;
                 for (;;) {
                     if (!streams_.contains(stream_id))
@@ -423,7 +497,7 @@ export namespace http::v3 {
                     auto capacity = body_buffer_limit;
                     if (auto it = context_.core.streams.find(stream_id); it != context_.core.streams.end())
                         capacity -= it->second->buffered_body_size;
-                    auto size = co_await stream->async_read(std::span{buffer}.first(capacity), scope_.stop_token());
+                    auto size = co_await stream->async_read(std::span{buffer}.first(capacity), reader.get_token());
                     if (!streams_.contains(stream_id))
                         co_return;
                     if (auto input = context_.inputs.find(stream_id); input != context_.inputs.end() && input->second.discarded)
@@ -504,8 +578,8 @@ export namespace http::v3 {
             conn_context<Queue>& context_;
             stream_map& streams_;
             std::unordered_set<std::int64_t> bound_streams_{};
-            http::detail::flush_gate flush_gate_{};
             http::detail::wake_queue<Queue> wakeups_{};
+            std::size_t flushing_{};
             std::size_t unacknowledged_{0};
             http::detail::waiter_slot<Queue> acknowledged_{};
             bool started_{false};

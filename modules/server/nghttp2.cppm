@@ -8,6 +8,7 @@ import :session.nghttp2;
 import :parse.nghttp2;
 import :trait;
 import :message;
+import :session.core;
 import :role;
 
 export namespace http::v2 {
@@ -120,7 +121,7 @@ export namespace http::v2 {
             // — does for HEAD. The shared predicate decides suppression.
             if (!http::response_has_body(*stream->core.decoded.method, head.status)) {
                 http::buffer_body empty;
-                co_await send_response(std::move(stream), std::move(head), empty);
+                co_await send_response(std::move(stream), std::move(head), empty, false);
                 co_return;
             }
             co_await send_response(std::move(stream), std::move(head), body);
@@ -180,7 +181,7 @@ export namespace http::v2 {
             // response is terminated by the end of the header section" — likewise for 204/304.
             if (req.method == method::HEAD || !http::status_allows_body(res.status)) {
                 http::buffer_body empty;
-                co_await send_response(std::move(promised), std::move(res), empty);
+                co_await send_response(std::move(promised), std::move(res), empty, false);
             } else {
                 co_await send_response(std::move(promised), std::move(res), body);
             }
@@ -213,12 +214,26 @@ export namespace http::v2 {
     private:
         // Submit and stream a response head and body on the given stream.
         template <body_stream Body>
-        auto send_response(std::shared_ptr<detail::stream_data<Queue>> sd, http::response head, Body& body) -> http::detail::operation<void> {
+        auto send_response(std::shared_ptr<detail::stream_data<Queue>> sd, http::response head, Body& body, bool content = true)
+            -> http::detail::operation<void> {
             auto stream_id = sd->core.id;
             std::array<char, 3> status;
             auto nva = http::detail::response_fields(head, status, detail::make_nv);
 
             auto binding = detail::bind_outbound_body(body);
+            if (content) {
+                std::exception_ptr failure;
+                try {
+                    binding.state->length = http::detail::measure_body(head.fields, body);
+                } catch (const usage_error&) {
+                    failure = std::current_exception();
+                }
+                if (failure) {
+                    detail::check(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_INTERNAL_ERROR), "reset invalid response");
+                    co_await runtime_.flush();
+                    std::rethrow_exception(failure);
+                }
+            }
 
             detail::check(nghttp2_submit_response2(session_.get(), stream_id, nva.data(), nva.size(), &binding.provider), "submit_response");
             ctx_.core.outbound_bodies[stream_id] = binding.state;

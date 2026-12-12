@@ -82,10 +82,16 @@ export namespace http::v1 {
                     st->value_seen = false;
                 }
                 st->headers_done = true;
+                st->http_major = p->http_major;
+                st->http_minor = p->http_minor;
                 if (auto status = http::status::from_number(static_cast<std::uint16_t>(p->status_code)))
                     st->status_code = *status;
                 else
                     st->status_overflow = true;
+                if constexpr (Type == HTTP_REQUEST)
+                    p->upgrade = 0;
+                else if (st->req_method == method::HEAD)
+                    p->flags |= F_SKIPBODY;
                 st->keep_alive = llhttp_should_keep_alive(p) != 0;
                 st->upgraded = llhttp_get_upgrade(p) != 0;
                 st->content_length = (p->content_length == std::numeric_limits<unsigned long long>::max()) ? 0 : p->content_length;
@@ -95,8 +101,6 @@ export namespace http::v1 {
                     // only a syntactically valid start line reaches this callback with
                     // a usable protocol version.
                     st->protocol_version_valid = (p->http_major == 1 && (p->http_minor == 0 || p->http_minor == 1)) || p->http_major > 1;
-                    st->http_major = p->http_major;
-                    st->http_minor = p->http_minor;
                     // RFC 9110 §10.1.1 — a 100-continue expectation in an HTTP/1.0
                     // request MUST be ignored.
                     bool http_1_0 = st->http_major == 1 && st->http_minor == 0;
@@ -215,8 +219,9 @@ export namespace http::v1 {
 
             // Reset per-message parsing state, keeping the parser for reuse and the
             // connection-scoped persistence flags and pending bytes.
-            void begin_message() {
+            void begin_message(method request_method = method::GET) {
                 state_ = {};
+                state_.req_method = request_method;
                 method_size_ = head_size_ = 0;
                 method_done_ = false;
                 // A typical header section fits; one allocation instead of one per
@@ -268,9 +273,6 @@ export namespace http::v1 {
                 if (buf.empty())
                     co_return 0;
                 for (;;) {
-                    if (state_.upgraded)
-                        co_return 0;
-
                     if (!state_.body.empty())
                         co_return state_.body.read(buf);
                     if (state_.complete)
@@ -433,13 +435,6 @@ export namespace http::v1 {
                 state_.pause = pause_kind::none;
             }
 
-            // After the header section has been parsed, resume the headers pause and
-            // advance llhttp with zero bytes. For a message llhttp knows has no body
-            // (a 204/304 response or a Content-Length: 0 message) this fires
-            // on_message_complete immediately; for a message with a body it is a no-op
-            // and read_body pulls the body bytes. A response to HEAD also ends at the
-            // header section (RFC 9110 §9.3.2), but llhttp cannot know the request
-            // method — the client layer completes that exchange itself.
             void advance_after_headers() {
                 if (state_.pause != pause_kind::headers)
                     return;
@@ -525,7 +520,7 @@ export namespace http::v1 {
             if (buf.empty() || state_->consumed)
                 co_return 0;
             auto size = co_await parser_.read_body(transport_, buf, stop);
-            if (size == 0 && (parser_.complete() || parser_.upgraded()))
+            if (size == 0 && parser_.complete())
                 state_->consumed = true;
             co_return size;
         }

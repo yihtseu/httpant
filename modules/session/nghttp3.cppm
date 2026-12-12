@@ -34,6 +34,8 @@ export namespace http::v3 {
     struct configuration {
         qpack_configuration compression{};
         std::uint64_t maximum_field_section_size{maximum_varint};
+        std::optional<std::size_t> maximum_pending_bytes{};
+        std::optional<std::size_t> maximum_pending_writes{};
     };
 
     struct qpack_state {
@@ -93,6 +95,7 @@ export namespace http::v3 {
         };
 
         template <template <class> class Queue = http::queues::local> struct outbound_body_state {
+            http::detail::body_length length{};
             std::vector<std::byte> data{};
             bool terminated{false};
             bool eof{false};
@@ -107,13 +110,33 @@ export namespace http::v3 {
         // definition lives in endpoint/nghttp3.cppm, which imports this partition.
         template <stream_factory S, template <class> class Queue = http::queues::local> class endpoint_runtime;
 
+        struct write_budget {
+            std::size_t bytes{};
+            std::size_t count{};
+        };
+
         struct acknowledgement {
+            write_budget& budget;
             std::size_t size{};
             bool fin{};
             bool ready{};
+
+            acknowledgement(write_budget& budget, std::size_t size, bool fin) : budget(budget), size(size), fin(fin) {
+                budget.bytes += size;
+                ++budget.count;
+            }
+            acknowledgement(const acknowledgement&) = delete;
+            auto operator=(const acknowledgement&) -> acknowledgement& = delete;
+            ~acknowledgement() {
+                budget.bytes -= size;
+                --budget.count;
+            }
         };
 
         struct stream_input_state {
+            std::stop_source reader{};
+            std::stop_source writer{};
+            bool writing{};
             std::uint64_t remaining{};
             std::deque<std::vector<std::byte>> retained{};
             std::size_t acknowledged{};
@@ -143,6 +166,14 @@ export namespace http::v3 {
             std::optional<std::int64_t> remote_qpack_encoder_stream_id{};
             std::optional<std::int64_t> remote_qpack_decoder_stream_id{};
             std::optional<std::uint64_t> peer_max_push_id{};
+            write_budget budget{};
+            using writer = http::detail::waiter_slot<Queue>;
+            std::vector<std::shared_ptr<writer>> writers{};
+
+            void wake_writers() noexcept {
+                for (auto& waiter : std::exchange(writers, {}))
+                    waiter->resume();
+            }
             std::unordered_map<std::int64_t, stream_input_state> inputs{};
             std::unordered_map<std::int64_t, std::size_t> deferred_consumption{};
             configuration local_configuration{};
@@ -225,24 +256,17 @@ export namespace http::v3 {
             }
         }
 
-        // Exception-path cleanup for the exchange registrations an operation makes
-        // before its first throwing suspension (fill_outbound_body, the submit calls,
-        // pump_outbound_body). Without it, a throw leaks the inserted entries until
-        // connection teardown: reap_closed_streams only reclaims streams the endpoint
-        // driver marked closed, and these never are. The guard erases exactly what
-        // the operation inserted and, once the stream was submitted to nghttp3,
-        // closes it at the sole protocol owner (mirroring the reset paths, RFC 9114
-        // §8) so a late peer frame cannot recreate the erased state through
-        // begin_headers. The original exception propagates unchanged.
+        template <template <class> class Queue> void fail_connection(conn_context<Queue>& ctx, std::exception_ptr failure);
+
         template <typename StreamMap, template <class> class Queue> struct exchange_registration {
             conn_context<Queue>& ctx;
             nghttp3_conn* conn;
-            StreamMap* open_streams{nullptr};
+            StreamMap& open_streams;
             std::int64_t stream_id{0};
             bool submitted{false};
             bool armed{true};
 
-            explicit exchange_registration(conn_context<Queue>& context, nghttp3_conn* connection, std::int64_t id, StreamMap* streams = nullptr)
+            explicit exchange_registration(conn_context<Queue>& context, nghttp3_conn* connection, std::int64_t id, StreamMap& streams)
                 : ctx(context), conn(connection), open_streams(streams), stream_id(id) {}
             exchange_registration(const exchange_registration&) = delete;
             auto operator=(const exchange_registration&) -> exchange_registration& = delete;
@@ -251,18 +275,29 @@ export namespace http::v3 {
                 if (!armed)
                     return;
                 ctx.core.outbound_bodies.erase(stream_id);
-                if (open_streams == nullptr) {
-                    if (submitted)
-                        static_cast<void>(nghttp3_conn_close_stream(conn, stream_id, NGHTTP3_H3_REQUEST_CANCELLED));
-                    return;
-                }
-                ctx.core.streams.erase(stream_id);
-                open_streams->erase(stream_id);
-                // RFC 9114 §8.1 — H3_REQUEST_CANCELLED: "used when the request or its
-                // response (including pushed response) is cancelled."
-                if (submitted)
+                auto handle = open_streams.extract(stream_id);
+                auto stream = ctx.core.streams.extract(stream_id);
+                bool reset = !ctx.core.connection_error && !handle.empty() && (stream.empty() || !stream.mapped()->core.closed);
+                if (submitted && reset)
                     static_cast<void>(nghttp3_conn_close_stream(conn, stream_id, NGHTTP3_H3_REQUEST_CANCELLED));
-                ctx.inputs.erase(stream_id);
+                auto input = ctx.inputs.extract(stream_id);
+                if (!input.empty()) {
+                    input.mapped().reader.request_stop();
+                    input.mapped().writer.request_stop();
+                }
+                if (reset) {
+                    try {
+                        handle.mapped()->shutdown(stream_side::both, application_error{NGHTTP3_H3_REQUEST_CANCELLED});
+                    } catch (...) {
+                        fail_connection(ctx, std::current_exception());
+                    }
+                }
+                if (!stream.empty()) {
+                    stream.mapped()->core.aborted = true;
+                    stream.mapped()->core.resume_capacity_waiter();
+                }
+                input = {};
+                ctx.wake_writers();
             }
 
             void disarm() noexcept { armed = false; }
@@ -389,6 +424,7 @@ export namespace http::v3 {
             http::detail::fail_connection(ctx.core, std::move(failure));
             for (auto& [_, body] : outbound_bodies)
                 terminate_outbound_body(*body);
+            ctx.wake_writers();
         }
 
         [[nodiscard]] inline auto reset_code(const std::exception_ptr& failure) -> std::optional<std::uint64_t> {

@@ -54,7 +54,7 @@ export namespace http::v1 {
                 throw;
             }
 
-            parser_.begin_message();
+            parser_.begin_message(head.method);
             // RFC 9110 §15.2 — a client MUST parse one or more 1xx responses before
             // the final response; each 1xx is terminated by the header section.
             try {
@@ -77,13 +77,17 @@ export namespace http::v1 {
                     bool bodyless = head.method == method::HEAD || tunnel || parser_.upgraded();
                     if (!is_informational(status) && !bodyless)
                         detail::validate_response_transfer_encoding(parser_.state().fields);
+                    if (status == 101 && (parser_.state().http_major != 1 || parser_.state().http_minor != 1 || !parser_.upgraded() ||
+                                          find_header(parser_.state().fields, "content-length") || find_header(parser_.state().fields, "transfer-encoding") ||
+                                          !detail::valid_switch(detail::upgrade_protocols(head.fields), parser_.state().fields)))
+                        throw detail::protocol_violation("http/1.1: invalid protocol switch");
                     if (parser_.upgraded() || !is_informational(status))
                         break;
                     // Skip the (empty) 1xx body to reach the next message.
                     std::array<std::byte, 1024> scratch;
                     while (co_await parser_.read_body(transport_, scratch, co_await current_stop_token()) != 0) {
                     }
-                    parser_.begin_message();
+                    parser_.begin_message(head.method);
                 }
             } catch (const protocol_error& failure) {
                 // RFC 9112 §6.3 — "If the sender closes the connection or the
@@ -114,16 +118,7 @@ export namespace http::v1 {
             };
 
             response_lifecycle_ = std::make_shared<typename response_body::lifecycle>();
-            // RFC 9110 §9.3.2 — "the server MUST NOT send content in such a
-            // response" (HEAD); a Content-Length field describes the content a GET
-            // would have sent. llhttp cannot know the request method, so the
-            // exchange completes at the header section: the body reader is born
-            // consumed and persistence is already known from the received fields.
-            if (head.method == method::HEAD) {
-                response_lifecycle_->consumed = true;
-                if (!parser_.should_keep_alive())
-                    closed_ = true;
-            } else if (head.method == method::CONNECT && is_successful(head_out.status)) {
+            if (head.method == method::CONNECT && is_successful(head_out.status)) {
                 // RFC 9112 §6.3 item 2 — "Any 2xx (Successful) response to a
                 // CONNECT request implies that the connection will become a tunnel
                 // immediately after the empty line that concludes the header

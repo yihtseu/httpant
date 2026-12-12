@@ -287,6 +287,8 @@ namespace httpant::testing {
             auto second = http::request_effective_uri(basic_get("/x?b"));
             expect(first.has_value() && second.has_value());
             expect(*first != *second);
+            expect(!http::request_effective_uri(basic_get("relative?x")));
+            expect(http::request_effective_uri(basic_get("https://example.com?x")) == "https://example.com/?x"sv);
         };
 
         "vary_and_304_update_preserve_forbidden_fields"_test = [] {

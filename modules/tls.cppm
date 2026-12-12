@@ -174,6 +174,8 @@ export namespace http::tls {
             explicit state(Transport transport) : transport(std::move(transport)) {}
             auto flush(std::stop_token stop) -> http::task<void> { co_await sending.run(flush_output(stop), stop); }
             auto flush_output(std::stop_token stop) -> http::task<void> {
+                if (failure)
+                    std::rethrow_exception(failure);
                 while (!output.empty()) {
                     auto bytes = std::move(spare_output);
                     bytes.swap(output);
@@ -186,8 +188,8 @@ export namespace http::tls {
                             remaining = remaining.subspan(count);
                         }
                     } catch (...) {
-                        // A partly written record stays first in line for the next flush.
-                        output.insert(output.begin(), remaining.begin(), remaining.end());
+                        failure = std::current_exception();
+                        output.clear();
                         throw;
                     }
                     bytes.clear();
@@ -246,6 +248,8 @@ export namespace http::tls {
             auto s = state_;
             const auto& stop = co_await http::current_stop_token();
             for (;;) {
+                if (s->failure)
+                    std::rethrow_exception(s->failure);
                 auto before = s->generation;
                 auto result = server ? wolfSSL_accept(native_handle()) : wolfSSL_connect(native_handle());
                 if (result == WOLFSSL_SUCCESS)
@@ -274,6 +278,8 @@ export namespace http::tls {
             for (;;) {
                 if (stop.stop_requested())
                     throw http::stopped{};
+                if (s->failure)
+                    std::rethrow_exception(s->failure);
                 auto before = s->generation;
                 auto result = wolfSSL_read(native_handle(), bytes.data(), std::min<std::size_t>(bytes.size(), 16384));
                 auto error = wolfSSL_get_error(native_handle(), result);
@@ -298,6 +304,8 @@ export namespace http::tls {
     private:
         auto shutdown(std::stop_token stop) -> http::task<void> {
             auto s = state_;
+            if (s->failure)
+                std::rethrow_exception(s->failure);
             auto result = wolfSSL_shutdown(native_handle());
             if (s->failure)
                 std::rethrow_exception(s->failure);
@@ -324,11 +332,19 @@ export namespace http::tls {
             for (;;) {
                 if (stop.stop_requested())
                     throw http::stopped{};
+                if (s->failure)
+                    std::rethrow_exception(s->failure);
                 auto before = s->generation;
                 auto result = wolfSSL_write(native_handle(), bytes.data(), std::min<std::size_t>(bytes.size(), 16384));
                 auto error = wolfSSL_get_error(native_handle(), result);
                 if (result > 0) {
-                    co_await s->flush(stop);
+                    try {
+                        co_await s->flush(stop);
+                    } catch (...) {
+                        s->failure = std::current_exception();
+                        s->output.clear();
+                        throw;
+                    }
                     co_return result;
                 }
                 co_await s->advance(error, before, stop);

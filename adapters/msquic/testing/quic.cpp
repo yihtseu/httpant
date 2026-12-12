@@ -75,12 +75,23 @@ namespace {
 
     auto write(stream& stream, std::span<const std::byte> data, bool fin) -> http::task<void> {
         const auto& stop = co_await http::current_stop_token();
-        auto result = co_await stream.async_write(data, fin, stop);
-        on_engine();
-        co_await std::move(result.buffer_release);
-        auto acked = co_await std::move(result.acknowledgement);
-        on_engine();
-        app::require(acked == data.size(), "write did not await the peer acknowledgement");
+        auto confirm = [](http::task<std::size_t> acknowledgement, std::size_t accepted) -> http::task<void> {
+            auto acked = co_await std::move(acknowledgement);
+            on_engine();
+            app::require(acked == accepted, "write did not await the peer acknowledgement");
+        };
+        auto send = [&](http::task_scope& scope) -> http::task<void> {
+            do {
+                auto result = co_await stream.async_write(data, fin, stop);
+                on_engine();
+                app::require(result.accepted <= data.size() && (data.empty() || result.accepted), "invalid write progress");
+                co_await std::move(result.buffer_release);
+                scope.spawn(confirm(std::move(result.acknowledgement), result.accepted));
+                data = data.subspan(result.accepted);
+            } while (!data.empty());
+            co_await scope.join();
+        };
+        co_await http::coroutine::with_scope(std::move(send));
     }
     auto read(stream& stream) -> http::task<std::vector<std::byte>> {
         const auto& stop = co_await http::current_stop_token();

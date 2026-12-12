@@ -33,6 +33,7 @@ export namespace http::v1 {
         struct exchange_state : body_lifecycle {
             exchange_state(method request_method, bool consumed) : body_lifecycle{consumed}, request_method(request_method) {}
             method request_method;
+            std::vector<std::string> offered;
             bool responded{false};
         };
 
@@ -57,6 +58,7 @@ export namespace http::v1 {
             std::optional<protocol_error> malformed{};
             try {
                 co_await parser_.read_headers(transport_);
+                detail::validate_request(parser_.state());
 
                 // RFC 9110 §10.1.1 — a 100-continue expectation requires an interim
                 // 100 (Continue) before the content is read.
@@ -66,10 +68,6 @@ export namespace http::v1 {
                     co_await http::detail::write_all(transport_, std::span<const std::byte>{bytes.data(), bytes.size()});
                     parser_.resume_after_continue();
                 }
-
-                auto& st = parser_.state();
-                if (st.headers_done)
-                    detail::validate_request(st);
             } catch (const protocol_error& failure) {
                 // RFC 9112 §3.2 — "A server MUST respond with a 400 (Bad Request)
                 // status code to any HTTP/1.1 request message that lacks a Host
@@ -124,6 +122,8 @@ export namespace http::v1 {
             };
 
             auto exchange = std::make_shared<exchange_state>(st.req_method, parser_.complete());
+            if (st.http_major == 1 && st.http_minor == 1)
+                exchange->offered = detail::upgrade_protocols(head.fields);
             active_exchange_ = exchange;
             co_return incoming_request{
                 .head = std::move(head),
@@ -163,7 +163,8 @@ export namespace http::v1 {
             // connection; responding consumes the token (the exchange record moves
             // out), so a second respond with the same token fails the check above.
             token.check_owner(*this);
-            if (is_informational(head.status) && (head.status != 101 || !parser_.connection_upgraded() || token.handle()->request_method == method::CONNECT))
+            if (is_informational(head.status) && (head.status != 101 || !token.handle()->consumed || token.handle()->request_method == method::CONNECT ||
+                                                  !detail::valid_switch(token.handle()->offered, head.fields)))
                 throw usage_error("http/1.1: respond requires a final status or protocol switch");
             auto exchange = token.take_handle();
             if (active_exchange_ != exchange || exchange->responded)
@@ -212,8 +213,7 @@ export namespace http::v1 {
             // RFC 9112 §9.6 — close after a "close" option, a 101 switch
             // (RFC 9110 §15.2.2), a successful CONNECT tunnel (RFC 9110 §9.3.6), or
             // a close-delimited response (RFC 9112 §6.3 item 8).
-            switched_ =
-                parser_.connection_upgraded() && (head.status == 101 || (exchange->request_method == method::CONNECT && is_successful(head.status)));
+            switched_ = head.status == 101 || (exchange->request_method == method::CONNECT && is_successful(head.status));
             if (close_requested_ || switched_ || close_delimited || http::field_contains_token(head.fields, "connection", "close"))
                 closed_ = true;
             exchange->responded = true;

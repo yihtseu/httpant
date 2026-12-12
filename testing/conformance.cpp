@@ -797,7 +797,8 @@ namespace httpant::testing {
             async_mock_stream client_transport{.input = s2c, .output = c2s};
             async_mock_stream server_transport{.input = c2s, .output = s2c};
 
-            http::v2::client<async_mock_stream> client{client_transport};
+            http::v2::client<async_mock_stream> client{client_transport,
+                                                       {.accept_push = [](const http::request& head, std::size_t) { return head.target == "/style.css"; }}};
             http::v2::server<async_mock_stream> server{server_transport};
 
             auto accept_request = [&]() -> http::task<h2_req> {
@@ -817,14 +818,40 @@ namespace httpant::testing {
             expect(received.head.target == "/index.html"sv);
             static_cast<void>(run_sync(drain_body(received.body)));
 
-            auto push_body = make_body("body{}");
-            run_sync(server.push(received.token, basic_get("/style.css"),
-                                 http::response{
-                                     .status = 200,
-                                     .reason = {},
-                                     .fields = {{"content-type", "text/css"}},
-                                 },
-                                 push_body));
+            auto css = std::string(192 * 1024, 'x');
+            auto push_body = make_body(css);
+            auto pending = http::coroutine::receive_push(client);
+            pending.start();
+            auto sending = server.push(received.token, basic_get("/style.css"),
+                                       http::response{
+                                           .status = 200,
+                                           .reason = {},
+                                           .fields = {{"content-type", "text/css"}},
+                                       },
+                                       push_body);
+            sending.start();
+            expect(!sending.done());
+            expect(pending.done() >> fatal);
+            auto pushed = run_sync(std::move(pending));
+            expect(pushed.promised_request.target == "/style.css"sv);
+            expect(pushed.pushed_response.status == 200_u);
+            expect(read_body_text(pushed.body) == css);
+            expect(sending.done() >> fatal);
+            sending.result();
+
+            auto unread = make_body(css);
+            auto abandoned = server.push(received.token, basic_get("/style.css"), http::response{.status = 200}, unread);
+            abandoned.start();
+            expect(!abandoned.done());
+            {
+                auto unclaimed = client.take_push();
+                expect(unclaimed.has_value() >> fatal);
+            }
+            expect(abandoned.done() >> fatal);
+            expect(throws<http::protocol_error>([&] { abandoned.result(); }));
+
+            auto excess = make_body("x");
+            expect(throws<http::protocol_error>([&] { run_sync(server.push(received.token, basic_get("/extra"), http::response{.status = 200}, excess)); }));
 
             auto response_body = make_body("<html/>");
             run_sync(http::coroutine::respond(server, std::move(received.token),
@@ -840,11 +867,7 @@ namespace httpant::testing {
             expect(response.head.status == 200_u);
             expect(read_body_text(response.body) == "<html/>"sv);
 
-            auto pushed = client.take_push();
-            expect(static_cast<bool>(pushed));
-            expect(pushed->promised_request.target == "/style.css"sv);
-            expect(pushed->pushed_response.status == 200_u);
-            expect(read_body_text(pushed->body) == "body{}"sv);
+            expect(!client.take_push().has_value());
         };
 
         // RFC 9113 §8.4 — "The server MUST include a value in the ":authority"
@@ -1725,7 +1748,7 @@ namespace httpant::testing {
             auto pushed = client.take_push();
             expect(static_cast<bool>(pushed));
             expect(pushed->pushed_response.status == 204_u);
-            expect(pushed->body.empty());
+            expect(run_sync(drain_body(pushed->body)).empty());
         };
 
         // RFC 9204 §2.1.2 — "When the decoder receives an encoded field section

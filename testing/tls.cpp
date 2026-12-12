@@ -84,6 +84,16 @@ namespace httpant::testing {
             run_sync(peers.client.close());
             run_sync(peers.server.close());
         };
+        "cancelled ciphertext cannot be replayed by a retry"_test = [] {
+            pair peers;
+            peers.handshake();
+            auto copy = peers.client;
+            auto payload = std::as_bytes(std::span{"upload", 6});
+            peers.client_error = 1;
+            expect(throws<http::stopped>([&] { run_sync(peers.client.async_write(payload)); }));
+            peers.client_error = 0;
+            expect(throws<http::stopped>([&] { run_sync(copy.async_write(payload)); }));
+        };
         "only close_notify ends a TLS stream"_test = [] {
             pair peers;
             peers.handshake();

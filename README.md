@@ -175,7 +175,9 @@ hostname verification. `handshake(server, required_protocol)` checks the selecte
 ALPN when `required_protocol` is nonempty. TLS 1.2 is the minimum version.
 
 All operations on a stream share one serialized executor. Copies share session
-state; synchronous wolfSSL memory I/O uses a 128 KiB pending-output limit.
+state. Synchronous wolfSSL memory I/O uses a 128 KiB pending-output limit.
+A failed ciphertext write ends the session. Subsequent operations report the
+failure to prevent replaying a partially transmitted record.
 Certificate and hostname failures throw `verification_failure`. A successful
 read returns its plaintext before further output work. Only `close_notify`
 produces EOF; a raw transport EOF throws. `close(stop)` checks shutdown, sends
@@ -551,6 +553,25 @@ http::v1::client<TcpStream> http1{tcp};
 http::v2::client<TlsStream> http2{tls};
 http::v3::client<QuicFactory> http3{quic};
 ```
+
+HTTP/2 delivers a push when its final response headers arrive. Start
+`http::coroutine::receive_push(client)` alongside the request, or poll
+`client.take_push()`. Read the returned `body` to restore flow-control credit.
+An unread push can exhaust the connection window and stall other streams.
+Dropping its reader cancels any unfinished push and returns unused credit.
+Keep the endpoint alive until all readers have been released.
+
+Set `http::v2::configuration::accept_push` to a synchronous predicate taking
+the promised request and the number of accepted pushes still awaiting pickup.
+Returning false declines the promise. By default, pending pushes are limited
+by `maximum_concurrent_streams`. Set `enable_push` to false to disable push.
+
+HTTP/3 expects the transport to pace `async_write` by accepting part of a
+buffer or suspending until capacity returns. A blocked stream leaves other
+streams eligible for output. Applications can also set positive connection
+budgets through `http::v3::configuration::maximum_pending_bytes` and
+`maximum_pending_writes`. Both are unset by default. Reservations cover
+writes in progress and accepted data awaiting ordered acknowledgement.
 
 HTTP/3 uses one nghttp3-owned QPACK state; `http::v3::configuration`
 controls its capacities and `compression_state()` exposes the peer SETTINGS

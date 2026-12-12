@@ -317,6 +317,21 @@ namespace httpant::testing {
             expect(interim.starts_with("HTTP/1.1 100 Continue\r\n\r\n"sv));
         };
 
+        "refused upgrade preserves request boundaries"_test = [] {
+            pipe input, output;
+            mock_stream transport{.input = input, .output = output};
+            http::v1::server server{transport};
+            push_text(input, "POST /upload HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: chat\r\nContent-Length: 5\r\n\r\nhello"
+                             "POST /next HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n");
+            auto first = run_sync(http::coroutine::receive(server));
+            expect(read_body_text(first.body) == "hello"sv);
+            run_sync(http::coroutine::respond(server, std::move(first.token), http::response{.status = 204}));
+            expect(!server.should_close() && !server.upgraded());
+            expect(throws<http::protocol_error>([&] { run_sync(http::coroutine::receive(server)); }));
+            auto replies = bytes_to_string(output.buffer);
+            expect(replies.contains("400 Bad Request") && !replies.contains("100 Continue"));
+        };
+
         // RFC 9112 §6.3 — "If a message is received with both a Transfer-Encoding and a
         // Content-Length header field, the Transfer-Encoding overrides the Content-Length.
         // Such a message might indicate an attempt to perform request smuggling (Section
@@ -549,6 +564,14 @@ namespace httpant::testing {
         // application protocol being used on this connection." — after a 101 the
         // connection runs the new protocol, not HTTP.
         "http1_client_101_switching_protocols_ends_http_exchange"_test = [] {
+            http1_client_fixture rejected;
+            rejected.queue_response("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n");
+            auto offer = basic_get("/chat");
+            offer.fields.push_back({"connection", "Upgrade"});
+            offer.fields.push_back({"upgrade", "websocket"});
+            expect(throws<http::protocol_error>([&] { static_cast<void>(rejected.issue(offer)); }));
+            expect(rejected.client.should_close());
+
             http1_client_fixture fixture;
             fixture.queue_response("HTTP/1.1 101 Switching Protocols\r\n"
                                    "Connection: Upgrade\r\n"
@@ -595,7 +618,8 @@ namespace httpant::testing {
             expect(!server.upgraded());
             expect(!server.should_close());
 
-            run_sync(http::coroutine::respond(server, std::move(request.token), http::response{.status = 101, .reason = {}, .fields = {}}));
+            run_sync(http::coroutine::respond(server, std::move(request.token),
+                                              http::response{.status = 101, .fields = {{"connection", "Upgrade"}, {"upgrade", "websocket"}}}));
             expect(server.upgraded());
             expect(server.should_close());
 
@@ -613,6 +637,13 @@ namespace httpant::testing {
         // HEAD response describes the content a GET would have sent, so the
         // exchange ends at the header section and the connection stays reusable.
         "http1_client_head_response_has_no_body"_test = [] {
+            http1_client_fixture persistent;
+            persistent.queue_response("HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n");
+            auto metadata = basic_get("/meta");
+            metadata.method = http::method::HEAD;
+            expect(persistent.issue(std::move(metadata)).body.empty());
+            expect(persistent.issue(basic_get("/next")).status == 204_u);
+
             http1_client_fixture fixture;
             fixture.queue_response("HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n"
                                    "HTTP/1.1 204 No Content\r\n\r\n");

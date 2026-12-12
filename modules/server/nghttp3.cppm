@@ -4,6 +4,7 @@ import httpant.dependencies.nghttp3;
 import std;
 import :trait;
 import :message;
+import :session.core;
 import :role;
 import :error;
 import :session.nghttp3;
@@ -121,7 +122,7 @@ export namespace http::v3 {
             auto id = token.handle()->core.id;
             detail::check_outbound_field_section(ctx_, fields);
             detail::check(nghttp3_conn_submit_info(conn_.get(), id, fields.data(), fields.size()), "submit_info");
-            co_await runtime_.flush();
+            co_await runtime_.flush(id);
         }
 
         template <body_stream Body> auto respond(exchange_token token, http::response res, Body& body) -> http::detail::operation<void> {
@@ -156,12 +157,12 @@ export namespace http::v3 {
             detail::check_outbound_field_section(ctx_, nva);
 
             auto outbound_body = std::make_shared<detail::outbound_body_state<Queue>>();
-            // Only the outbound-body registration is new here: the stream state
-            // belongs to the received exchange, so the guard must not touch it.
-            detail::exchange_registration<typename detail::endpoint_runtime<S, Queue>::stream_map, Queue> guard{ctx_, conn_.get(), stream_id};
-            if (allows_body)
+            detail::exchange_registration guard{ctx_, conn_.get(), stream_id, open_streams_};
+            guard.submitted = true;
+            if (allows_body) {
+                outbound_body->length = http::detail::measure_body(res.fields, body);
                 co_await detail::fill_outbound_body(body, *outbound_body);
-            else
+            } else
                 outbound_body->eof = true;
             if (ctx_.core.connection_error)
                 std::rethrow_exception(ctx_.core.connection_error);
@@ -178,7 +179,6 @@ export namespace http::v3 {
                           "submit_response");
             // Registered even without content: the FIN acknowledgement and the
             // stream's end reach the exchange through it.
-            guard.submitted = true;
             ctx_.core.outbound_bodies[stream_id] = outbound_body;
             if (!outbound_body->eof) {
                 // RFC 9114 §4.1 — response content is sent as DATA frames on the
@@ -187,12 +187,12 @@ export namespace http::v3 {
                 detail::check(nghttp3_conn_set_stream_user_data(conn_.get(), stream_id, outbound_body.get()), "set_stream_user_data");
             }
             co_await detail::pump_outbound_body(body, *outbound_body, stream_id, conn_.get(), runtime_);
-            guard.disarm();
             // The response is out once the peer acknowledges its FIN: closing
             // the connection earlier would discard what the peer has not received.
             co_await http::detail::park_until{outbound_body->ack_waiter, [this, &outbound_body] {
                                                   return outbound_body->fin_acknowledged || outbound_body->reset || ctx_.core.connection_error;
                                               }};
+            guard.disarm();
             ctx_.core.outbound_bodies.erase(stream_id);
             if (!outbound_body->fin_acknowledged) {
                 if (ctx_.core.connection_error)

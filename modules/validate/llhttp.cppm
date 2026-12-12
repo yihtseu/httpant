@@ -189,6 +189,33 @@ export namespace http::v1 {
                 throw protocol_violation("http/1.1: Transfer-Encoding final coding is not chunked");
         }
 
+        inline auto upgrade_protocols(const headers& fields) -> std::vector<std::string> {
+            std::vector<std::string> result;
+            if (!field_contains_token(fields, "connection", "upgrade"))
+                return result;
+            for (auto line : find_all_headers(fields, "upgrade")) {
+                for (auto part : std::views::split(line, ',')) {
+                    auto protocol = trim_ows(std::string_view{part.begin(), part.end()});
+                    auto slash = protocol.find('/');
+                    if (!http::detail::is_token(protocol.substr(0, slash)) || (slash != protocol.npos && !http::detail::is_token(protocol.substr(slash + 1))))
+                        return {};
+                    result.emplace_back(protocol);
+                }
+            }
+            return result;
+        }
+
+        inline auto valid_switch(const std::vector<std::string>& offered, const headers& fields) -> bool {
+            auto selected = upgrade_protocols(fields);
+            return !selected.empty() && std::ranges::all_of(selected, [&](std::string_view protocol) {
+                auto slash = protocol.find('/');
+                return std::ranges::any_of(offered, [&](std::string_view candidate) {
+                    return candidate.find('/') == slash && iequal(candidate.substr(0, slash), protocol.substr(0, slash)) &&
+                           (slash == protocol.npos || candidate.substr(slash) == protocol.substr(slash));
+                });
+            });
+        }
+
         inline void validate_request(const parser_state& st) {
             // RFC 9112 §3.2 — "A server MUST respond with a 400 (Bad Request) status
             // code to any HTTP/1.1 request message that lacks a Host header field and

@@ -74,6 +74,18 @@ export namespace http::execution {
     };
     inline constexpr request_t request{};
 
+    struct receive_push_t {
+        template <typename Client>
+            requires requires(Client& client) { client.receive_push(); }
+        auto operator()(Client& client) const {
+            return http::defer([&client] { return client.receive_push(); });
+        }
+        template <stdexec::sender Sender, typename Client> auto operator()(Sender&& sender, Client& client) const {
+            return stdexec::let_value(std::forward<Sender>(sender), [&client] { return receive_push_t{}(client); });
+        }
+    };
+    inline constexpr receive_push_t receive_push{};
+
     struct receive_t {
         template <typename Server>
             requires requires(Server& server) { server.receive(); }

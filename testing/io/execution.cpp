@@ -501,6 +501,10 @@ namespace {
         require(count == sent.size() && written == sent.size() && sent == received, "UDP must preserve the datagram");
         require(source == io::ip::udp::endpoint{io::ip::address_v4{{127, 0, 0, 1}}, first.local_endpoint().port()}, "UDP must report the source endpoint");
 
+        std::vector<std::byte> oversized(65536);
+        auto rejected = run(context, io::async_send_to(first, io::buffer(oversized), destination));
+        require(rejected.error && !rejected.value, "an oversized datagram must fail without reporting a successful send");
+
         std::array<std::byte, 0> empty;
         auto zero = run(context, stdexec::when_all(io::async_receive_from(second, io::buffer(empty), source_hint),
                                                    io::async_send_to(first, io::buffer(empty), destination)));

@@ -32,6 +32,9 @@ namespace {
             expect(nothrow([&] { ws::check_response(response, "dGhlIHNhbXBsZSBub25jZQ==", "fughetta-worker.v1"); }));
             response.fields.push_back({"sec-websocket-accept", "repeated"});
             expect(throws<ws::failure>([&] { ws::check_response(response, "dGhlIHNhbXBsZSBub25jZQ==", "fughetta-worker.v1"); }));
+            request.fields.push_back({"sec-websocket-protocol", "other"});
+            expect(throws<ws::failure>([&] { ws::opening_response(request, "fughetta-worker.v1"); }));
+            request.fields.pop_back();
             request.fields.push_back({"sec-websocket-extensions", "permessage-deflate"});
             expect(throws<ws::failure>([&] { ws::opening_response(request, "fughetta-worker.v1"); }));
             expect(throws<ws::failure>([] { ws::accept("dGhlIHNhbXBsZSBub25jZR=="); }));

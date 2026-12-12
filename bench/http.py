@@ -30,7 +30,7 @@ def native_path(path, windows):
 
 def verify(text, backend, protocol, interface, count, samples, size):
     rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
-    expected = {"uring": "liburing", "ioring": "windows-io-ring"}.get(backend, backend)
+    expected = {"uring": "liburing", "ioring": "windows-io-ring", "kqueue": "kqueue-readv-writev"}.get(backend, backend)
     if len(rows) != 2 * samples:
         raise RuntimeError("each sample must contain both endpoint roles")
     for row in rows:

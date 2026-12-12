@@ -1077,6 +1077,7 @@ export namespace http {
     public:
         explicit span_body(std::span<const std::byte> bytes) noexcept : remaining_(bytes) {}
         [[nodiscard]] auto empty() const noexcept -> bool { return remaining_.empty(); }
+        [[nodiscard]] auto remaining() const noexcept -> std::size_t { return remaining_.size(); }
         auto read(std::span<std::byte> output) noexcept -> std::size_t {
             auto size = std::min(output.size(), remaining_.size());
             std::ranges::copy(remaining_.first(size), output.begin());
@@ -1104,6 +1105,7 @@ export namespace http {
         explicit buffer_body(std::vector<std::byte> data) : data_(std::move(data)) {}
 
         [[nodiscard]] auto empty() const noexcept -> bool { return data_.empty(); }
+        [[nodiscard]] auto remaining() const noexcept -> std::size_t { return data_.remaining(); }
         auto read(std::span<std::byte> output) -> std::size_t { return data_.read(output); }
 
         struct read_awaiter {
@@ -1147,6 +1149,8 @@ export namespace http {
             if (!buffer_)
                 buffer_ = std::make_unique_for_overwrite<std::byte[]>(io_buffer_size);
             auto n = co_await body_.async_read(std::span{buffer_.get(), io_buffer_size}, co_await current_stop_token());
+            if (n > io_buffer_size)
+                throw usage_error("body source returned an invalid byte count");
             offset_ = 0;
             size_ = n;
             if (n == 0) {
@@ -1179,6 +1183,7 @@ export namespace http {
         }
         [[nodiscard]] auto eof() const -> bool { return eof_; }
         [[nodiscard]] auto drained() const -> bool { return offset_ >= size_; }
+        [[nodiscard]] auto pending() const noexcept -> std::size_t { return size_ - offset_; }
 
     private:
         // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): constant cannot overflow
@@ -1223,6 +1228,7 @@ export namespace http {
         void detach() noexcept { phase_ = phase::waiting; }
         [[nodiscard]] auto eof() const noexcept -> bool { return phase_ == phase::eof; }
         [[nodiscard]] auto drained() const noexcept -> bool { return body_.empty(); }
+        [[nodiscard]] auto pending() const noexcept -> std::size_t { return phase_ == phase::data ? body_.remaining() : 0; }
 
     private:
         enum class phase { waiting, data, eof };

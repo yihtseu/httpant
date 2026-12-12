@@ -8,8 +8,15 @@ import :session.nghttp2;
 import :parse.nghttp2;
 import :trait;
 import :message;
+import :session.core;
 
 export namespace http::v2 {
+
+    template <template <class> class Queue = http::queues::local> struct pushed_exchange {
+        request promised_request;
+        response pushed_response;
+        body_reader<Queue> body;
+    };
 
     // ─── HTTP/2 client (RFC 9113) ─────────────────────────────────
 
@@ -52,6 +59,13 @@ export namespace http::v2 {
             if (!fields)
                 throw usage_error(std::string{"http/2: "} + std::string{http::detail::request_field_error_name(fields.error())});
 
+            auto sd = std::make_shared<detail::stream_data<Queue>>();
+
+            auto binding = detail::bind_outbound_body(body);
+            binding.state->length = http::detail::measure_body(head.fields, body, head.method == method::TRACE);
+            if (head.method == method::TRACE && !(co_await binding.bridge->refill()))
+                throw usage_error("trace cannot carry content");
+
             if (head.method != method::CONNECT) {
                 auto scheme = request_scheme(head);
                 auto authority = request_authority(head);
@@ -65,10 +79,6 @@ export namespace http::v2 {
                     ctx_.origin_authority = std::string(*authority);
                 }
             }
-
-            auto sd = std::make_shared<detail::stream_data<Queue>>();
-
-            auto binding = detail::bind_outbound_body(body);
 
             auto stream_id = detail::check_stream_id(
                 nghttp2_submit_request2(session_.get(), nullptr, fields->data(), fields->size(), &binding.provider, nullptr), "submit_request");
@@ -134,24 +144,35 @@ export namespace http::v2 {
 
         [[nodiscard]] auto compression_state() const -> hpack_state { return runtime_.compression_state(configuration_.compression); }
 
-        // A push whose promised stream the peer reset before its response completed
-        // is never delivered: take_push surfaces the abort as a typed stream error
-        // with the peer's RST_STREAM code (RFC 9113 §6.4), with RFC 9113 §8.7
-        // retry semantics for REFUSED_STREAM. Aborts are reported before completed
-        // pushes so an application that polls take_push learns of a vanished push
-        // promptly instead of through a silent gap in the sequence.
-        auto take_push() -> std::optional<pushed_exchange> {
-            if (!ctx_.aborted_pushes.empty()) {
-                auto push = ctx_.aborted_pushes.front();
-                ctx_.aborted_pushes.pop_front();
-                detail::throw_push_abort(push);
-            }
-            if (ctx_.completed_pushes.empty())
+        auto take_push() -> std::optional<pushed_exchange<Queue>> {
+            if (ctx_.pushes.empty())
                 return std::nullopt;
-            auto push = std::move(ctx_.completed_pushes.front());
-            ctx_.completed_pushes.pop_front();
-            ctx_.last_processed_peer_stream_id = std::max(ctx_.last_processed_peer_stream_id, push.stream_id);
-            return std::move(push.exchange);
+            auto stream = std::move(ctx_.pushes.front());
+            ctx_.pushes.pop_front();
+            --ctx_.pending_pushes;
+            if (stream->core.aborted)
+                detail::throw_stream_abort(*stream);
+            auto id = stream->core.id;
+            ctx_.last_processed_peer_stream_id = std::max(ctx_.last_processed_peer_stream_id, id);
+            return pushed_exchange<Queue>{
+                .promised_request = std::move(*stream->promise),
+                .pushed_response = {.status = stream->core.status_code, .fields = std::move(stream->core.decoded.regular)},
+                .body = body_reader<Queue>{ctx_, stream, detail::credit_return{runtime_, id}},
+            };
+        }
+
+        auto receive_push() -> http::detail::operation<pushed_exchange<Queue>> {
+            auto ready = [&] {
+                return !ctx_.pushes.empty() || ctx_.core.connection_error || ((!ctx_.limits.enable_push || ctx_.core.goaway_received) && !ctx_.pending_pushes);
+            };
+            while (!ready())
+                co_await http::detail::park_until{ctx_.push_waiter, ready};
+            if (auto push = take_push())
+                co_return std::move(*push);
+            detail::rethrow_connection_error(ctx_);
+            if (!ctx_.limits.enable_push)
+                throw usage_error("http/2: push disabled");
+            throw detail::make_goaway_rejection(std::nullopt);
         }
 
         [[nodiscard]] auto goaway_received() const -> bool { return ctx_.core.goaway_received; }

@@ -109,17 +109,22 @@ export namespace http::websocket {
                 }
             return value;
         }
-        inline auto offered(std::string_view values, std::string_view desired) -> bool {
-            for (auto part : std::views::split(values, ',')) {
-                std::string_view value{part.begin(), part.end()};
-                while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
-                    value.remove_prefix(1);
-                while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
-                    value.remove_suffix(1);
-                if (value == desired)
-                    return true;
+        inline auto offered(const headers& fields, std::string_view desired) -> bool {
+            std::unordered_set<std::string_view> protocols;
+            for (auto line : find_all_headers(fields, "sec-websocket-protocol")) {
+                if (line.empty())
+                    return false;
+                for (auto part : std::views::split(line, ',')) {
+                    std::string_view value{part.begin(), part.end()};
+                    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+                        value.remove_prefix(1);
+                    while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+                        value.remove_suffix(1);
+                    if (!http::detail::is_token(value) || !protocols.insert(value).second)
+                        return false;
+                }
             }
-            return false;
+            return protocols.contains(desired);
         }
     } // namespace detail
 
@@ -134,8 +139,7 @@ export namespace http::websocket {
     inline auto opening_response(const request& head, std::string_view subprotocol) -> response {
         if (head.method != method::GET || !field_contains_token(head.fields, "connection", "upgrade") ||
             !detail::equal_name(detail::single(head.fields, "upgrade").value_or(""), "websocket") ||
-            detail::single(head.fields, "sec-websocket-version") != std::optional<std::string_view>{"13"} ||
-            !std::ranges::any_of(find_all_headers(head.fields, "sec-websocket-protocol"), [&](auto line) { return detail::offered(line, subprotocol); }) ||
+            detail::single(head.fields, "sec-websocket-version") != std::optional<std::string_view>{"13"} || !detail::offered(head.fields, subprotocol) ||
             detail::single(head.fields, "sec-websocket-extensions"))
             throw failure(1002, "WebSocket handshake was refused");
         return {.status = 101,
@@ -145,7 +149,7 @@ export namespace http::websocket {
                            {"sec-websocket-protocol", std::string{subprotocol}}}};
     }
     inline void check_response(const response& head, std::string_view nonce, std::string_view subprotocol) {
-        if (head.status != 101 || !field_contains_token(head.fields, "connection", "upgrade") ||
+        if (!http::detail::is_token(subprotocol) || head.status != 101 || !field_contains_token(head.fields, "connection", "upgrade") ||
             !detail::equal_name(detail::single(head.fields, "upgrade").value_or(""), "websocket") ||
             detail::single(head.fields, "sec-websocket-accept") != std::optional<std::string_view>{accept(nonce)} ||
             detail::single(head.fields, "sec-websocket-protocol") != std::optional<std::string_view>{subprotocol} ||

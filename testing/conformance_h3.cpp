@@ -149,13 +149,6 @@ namespace httpant::testing {
             auto async_read(std::span<std::byte> buf, std::stop_token) -> read_awaiter { return {*this, buf}; }
         };
 
-        // Internal-machinery test double: a recording stream factory whose stream
-        // writes and acknowledgements complete only when the test opens the matching
-        // gate, modeled on recording_stream_factory (test_support.hpp) but
-        // self-contained here. The synchronous recording factory can never park
-        // inside flush_output, so two internal paths stay unexercised without these
-        // gates: the flush_gate waiter queue (a second flush() while the first is
-        // suspended in async_write) and the transport ACK wait of a body batch.
         struct gated_stream_factory {
             struct stream;
             // stream_factory contract: the handle type created/accepted by this
@@ -505,7 +498,7 @@ namespace httpant::testing {
             http::v3::client<gated_stream_factory> client{client_transport};
             http::v3::server<gated_stream_factory> server{server_transport};
 
-            h3_gated_pair() {
+            explicit h3_gated_pair(http::v3::configuration config = {}) : client(client_transport, config) {
                 run_sync(http::coroutine::start(client));
                 route_gated_writes_to(client_transport, server_transport);
                 run_sync(http::coroutine::start(server));
@@ -802,15 +795,7 @@ namespace httpant::testing {
             expect(pair.server_transport.closes.empty());
         };
 
-        // Internal machinery test: flush_gate serializes flush_output. With the
-        // write gate closed, the first request's flush holds the gate suspended
-        // mid-write; the second request's flush must queue on the gate instead of
-        // entering nghttp3_conn_writev_stream concurrently. nghttp3 has not
-        // advanced the write offset for the first batch, so a concurrent flush
-        // would receive the same unsent batch and duplicate it on the wire —
-        // without the gate, the "each payload exactly once" assertions below
-        // fail. Not HTTP RFC behavior.
-        "http3_flush_gate_serializes_concurrent_flushes"_test = [] {
+        "http3 stalled stream allows independent uploads"_test = [] {
             h3_gated_pair pair;
 
             pair.client_transport.write_gate_open = false;
@@ -818,14 +803,15 @@ namespace httpant::testing {
             auto first = http::coroutine::request(pair.client, basic_get("/first"), first_body);
             first.start();
             expect(!first.done());
-            // The first flush holds the gate suspended inside async_write.
             expect(pair.client_transport.pending_writes.size() == 1_u);
 
+            pair.client_transport.write_gate_open = true;
             auto second_body = make_body("second-body-payload");
             auto second = http::coroutine::request(pair.client, basic_get("/second"), second_body);
             second.start();
             expect(!second.done());
-            // The second flush queued on the gate: it never reached the wire.
+            expect(count_payload_occurrences(pair.client_transport.writes, "second-body-payload") == 1_u);
+            expect(count_payload_occurrences(pair.client_transport.writes, "first-body-payload") == 0_u);
             expect(pair.client_transport.pending_writes.size() == 1_u);
 
             pair.client_transport.open_write_gate();
@@ -841,15 +827,15 @@ namespace httpant::testing {
             route_gated_writes_to(pair.client_transport, pair.server_transport);
             auto receive_first = http::coroutine::receive(pair.server);
             receive_first.start();
-            auto incoming_first = run_sync(std::move(receive_first));
-            expect(incoming_first.head.target == "/first"sv);
-            expect(read_body_text(incoming_first.body) == "first-body-payload"sv);
+            auto incoming_second = run_sync(std::move(receive_first));
+            expect(incoming_second.head.target == "/second"sv);
+            expect(read_body_text(incoming_second.body) == "second-body-payload"sv);
 
             auto receive_second = http::coroutine::receive(pair.server);
             receive_second.start();
-            auto incoming_second = run_sync(std::move(receive_second));
-            expect(incoming_second.head.target == "/second"sv);
-            expect(read_body_text(incoming_second.body) == "second-body-payload"sv);
+            auto incoming_first = run_sync(std::move(receive_second));
+            expect(incoming_first.head.target == "/first"sv);
+            expect(read_body_text(incoming_first.body) == "first-body-payload"sv);
 
             http::buffer_body empty_first;
             run_sync(
@@ -865,7 +851,47 @@ namespace httpant::testing {
             expect(received_second.head.status == 200_u);
         };
 
-        // Internal machinery test: peer acknowledgements never pace the writes.
+        "http3 rejects inconsistent request content before transmission"_test = [] {
+            h3_gated_pair pair;
+            auto head = basic_get("/content");
+            auto body = make_body("data");
+            head.method = http::method::TRACE;
+            expect(throws<http::usage_error>([&] { run_sync(http::coroutine::request(pair.client, head, body)); }));
+            head.method = http::method::POST;
+            head.fields.push_back({"content-length", "3"});
+            expect(throws<http::usage_error>([&] { run_sync(http::coroutine::request(pair.client, head, body)); }));
+        };
+
+        "http3 upload waits for credit and cancellation releases the response reader"_test = [] {
+            h3_gated_pair pair{{.maximum_pending_bytes = 128, .maximum_pending_writes = 4}};
+            auto& transport = pair.client_transport;
+            transport.ack_gate_open = false;
+            chunked_body body;
+            for (int i = 0; i < 40; ++i)
+                body.chunks.push_back(bytes_of("part"));
+            std::stop_source stop;
+            auto request = http::coroutine::request(pair.client, basic_get("/upload"), body);
+            request.start(stop.get_token());
+            expect(!body.chunks.empty() && transport.pending_acks.size() == 4_u);
+            std::stop_source blocked;
+            auto waiting = http::coroutine::request(pair.client, basic_get("/blocked"));
+            waiting.start(blocked.get_token());
+            expect(!waiting.done());
+            blocked.request_stop();
+            expect(waiting.done() >> fatal);
+            expect(throws<http::stopped>([&] { waiting.result(); }));
+            expect(transport.pending_acks.size() == 4_u);
+            transport.ack_gate_open = true;
+            while (transport.release_next_ack()) {
+            }
+            expect(body.chunks.empty() && !request.done());
+            stop.request_stop();
+            expect(request.done() >> fatal);
+            expect(throws<http::stopped>([&] { request.result(); }));
+            expect(transport.shutdowns.size() == 2_u);
+            expect(!transport.inbound(0).waiter);
+        };
+
         // With the ACK gate closed, a multi-chunk upload and its FIN all reach the
         // transport; the respond, though, completes only once the peer
         // acknowledges its FIN, since closing the connection earlier would

@@ -331,7 +331,8 @@ namespace native_io {
                         default:
                             throw std::system_error(std::make_error_code(std::errc::invalid_argument));
                         }
-                        if (error == asio::error::message_size)
+                        if (error == asio::error::message_size &&
+                            (r.kind == operation::receive || r.kind == operation::receive_from || r.kind == operation::read))
                             error.clear();
                     }
                 }

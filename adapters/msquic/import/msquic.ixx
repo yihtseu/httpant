@@ -76,6 +76,7 @@ export using ::QUIC_STREAM_EVENT_PEER_RECEIVE_ABORTED;
 export using ::QUIC_STREAM_EVENT_PEER_SEND_ABORTED;
 export using ::QUIC_STREAM_EVENT_PEER_SEND_SHUTDOWN;
 export using ::QUIC_STREAM_EVENT_RECEIVE;
+export using ::QUIC_STREAM_EVENT_IDEAL_SEND_BUFFER_SIZE;
 export using ::QUIC_STREAM_EVENT_SEND_COMPLETE;
 export using ::QUIC_STREAM_EVENT_SHUTDOWN_COMPLETE;
 export using ::QUIC_STREAM_EVENT_START_COMPLETE;
@@ -111,6 +112,7 @@ export namespace httpant::dependencies {
     inline constexpr auto connection_local_address = QUIC_PARAM_CONN_LOCAL_ADDRESS;
     inline constexpr auto connection_remote_address = QUIC_PARAM_CONN_REMOTE_ADDRESS;
     inline constexpr auto stream_id = QUIC_PARAM_STREAM_ID;
+    inline constexpr auto ideal_send_buffer = QUIC_PARAM_STREAM_IDEAL_SEND_BUFFER_SIZE;
     inline auto quic_port(const QUIC_ADDR& address) -> uint16_t { return QuicAddrGetPort(&address); }
     // QuicAddrGetFamily has internal linkage in the msquic headers, so it cannot be
     // re-exported; this wrapper keeps the helper reachable for module consumers.

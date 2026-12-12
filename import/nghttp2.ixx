@@ -33,6 +33,7 @@ export using ::NGHTTP2_NV_FLAG_NONE;
 export using ::NGHTTP2_NV_FLAG_NO_INDEX;
 export using ::NGHTTP2_PROTOCOL_ERROR;
 export using ::NGHTTP2_PUSH_PROMISE;
+export using ::NGHTTP2_CANCEL;
 export using ::NGHTTP2_REFUSED_STREAM;
 export using ::NGHTTP2_SETTINGS;
 export using ::NGHTTP2_SETTINGS_ENABLE_PUSH;

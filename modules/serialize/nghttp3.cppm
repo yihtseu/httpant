@@ -52,8 +52,12 @@ export namespace http::v3 {
                 co_return;
             if (size > data.size())
                 throw usage_error("http/3: body source returned an invalid byte count");
-            data.resize(size);
-            state.data = std::move(data);
+            if (!state.length.accept(size))
+                throw usage_error("body length does not match content-length or method");
+            if (size == data.size())
+                state.data = std::move(data);
+            else
+                state.data.assign(data.begin(), data.begin() + size);
             state.eof = size == 0;
         }
 
@@ -61,7 +65,7 @@ export namespace http::v3 {
         inline auto pump_outbound_body(Body& body, outbound_body_state<Queue>& state, std::int64_t stream_id, nghttp3_conn* connection,
                                        endpoint_runtime<S, Queue>& runtime) -> http::detail::operation<void> {
             for (;;) {
-                co_await runtime.flush();
+                co_await runtime.flush(stream_id);
                 if (state.terminated || state.eof)
                     co_return;
                 if (!state.data.empty())

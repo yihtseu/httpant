@@ -14,6 +14,38 @@ export namespace http {
 
     namespace detail {
 
+        struct body_length {
+            std::optional<std::uint64_t> remaining{};
+
+            auto accept(std::size_t size) noexcept -> bool {
+                if (!remaining)
+                    return true;
+                if (size > *remaining || (!size && *remaining))
+                    return false;
+                *remaining -= size;
+                return true;
+            }
+        };
+
+        template <body_stream Body> auto measure_body(const headers& fields, const Body& body, bool trace = false) -> body_length {
+            body_length length;
+            if (auto value = find_header(fields, "content-length")) {
+                auto [end, error] = std::from_chars(value->data(), value->data() + value->size(), length.remaining.emplace());
+                if (error != std::errc{} || end != value->data() + value->size())
+                    throw usage_error("invalid content-length");
+            }
+            if (trace) {
+                if (length.remaining.value_or(0))
+                    throw usage_error("trace cannot declare content");
+                length.remaining = 0;
+            }
+            if constexpr (std::same_as<Body, buffer_body> || std::same_as<Body, span_body>) {
+                if (length.remaining && body.remaining() != *length.remaining)
+                    throw usage_error("body length does not match content-length or method");
+            }
+            return length;
+        }
+
         // ─── Engine object handles ──────────────────────────────────
 
         // An owned engine object: a unique_ptr bound to the engine's destructor. The

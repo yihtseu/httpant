@@ -22,57 +22,18 @@ export namespace http::v2 {
                    std::size_t valuelen, std::uint8_t, void* ud) -> int {
                     auto& ctx = *static_cast<session_context<Queue>*>(ud);
                     return http::detail::callback_boundary(ctx, NGHTTP2_ERR_CALLBACK_FAILURE, [&]() -> int {
+                        auto& available = ctx.field_remaining;
+                        if (available < 32 || namelen > available - 32 || valuelen > available - 32 - namelen)
+                            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+                        available -= 32 + namelen + valuelen;
                         if (frame->hd.type == NGHTTP2_PUSH_PROMISE) {
                             // RFC 9113 §8.4.1 — "The PUSH_PROMISE frame includes a field block that contains
                             // control data and a complete set of request header fields that the server
                             // attributes to the request." — the promised request's pseudo-headers are
                             // captured here.
-                            auto promised_stream_id = frame->push_promise.promised_stream_id;
-                            // RFC 9113 §8.4 — a push the client already rejected (§8.4 validation in
-                            // on_frame_recv_callback) must not be recorded or delivered.
-                            if (ctx.rejected_pushes.contains(promised_stream_id))
-                                return 0;
-                            auto& push = ctx.pushed_streams[promised_stream_id];
-                            if (!push) {
-                                push = std::make_shared<push_data>();
-                                push->promised_stream_id = promised_stream_id;
-                                push->associated_stream_id = frame->hd.stream_id;
-                            }
-
                             auto n = std::string(reinterpret_cast<const char*>(name), namelen);
                             auto v = std::string(reinterpret_cast<const char*>(value), valuelen);
-                            static_cast<void>(push->request.append(std::move(n), std::move(v)));
-                            return 0;
-                        }
-
-                        if (auto push_it = ctx.pushed_streams.find(frame->hd.stream_id); push_it != ctx.pushed_streams.end()) {
-                            if (push_it->second->headers_done)
-                                return 0;
-                            auto n = std::string(reinterpret_cast<const char*>(name), namelen);
-                            auto v = std::string(reinterpret_cast<const char*>(value), valuelen);
-                            if (push_it->second->response.append(n, v) == http::detail::field_disposition::deferred_status) {
-                                // RFC 9113 §8.1.1 — "Malformed requests or responses that
-                                // are detected MUST be treated as a stream error (Section
-                                // 5.4.2) of type PROTOCOL_ERROR." — a malformed :status
-                                // makes the pushed response malformed. The reset is
-                                // submitted directly: returning a callback failure code
-                                // would make nghttp2 reset the stream with INTERNAL_ERROR
-                                // instead. The stream is marked rejected so later frames
-                                // of the promised stream are ignored, and locally aborted
-                                // (with the submitted code) so the close event is recorded
-                                // as this endpoint's own abort, never attributed to the
-                                // peer — mirroring the request/response treatment in the
-                                // streams branch.
-                                auto status = http::status::parse(v);
-                                if (!status) {
-                                    ctx.rejected_pushes.insert(frame->hd.stream_id);
-                                    push_it->second->locally_aborted = true;
-                                    push_it->second->local_reset_code = NGHTTP2_PROTOCOL_ERROR;
-                                    (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, frame->hd.stream_id, NGHTTP2_PROTOCOL_ERROR);
-                                    return 0;
-                                }
-                                push_it->second->status_code = *status;
-                            }
+                            static_cast<void>(ctx.promise.append(std::move(n), std::move(v)));
                             return 0;
                         }
 
@@ -123,45 +84,33 @@ export namespace http::v2 {
                         // PUSH_PROMISE field block is complete, the promised request's method is checked;
                         // only GET/HEAD are both safe and cacheable, and PUSH_PROMISE cannot carry
                         // content.
-                        auto promised_stream_id = frame->push_promise.promised_stream_id;
-                        auto it = ctx.pushed_streams.find(promised_stream_id);
-                        if (it != ctx.pushed_streams.end()) {
-                            const auto& push = it->second;
-                            // RFC 9113 §8.3.1 — "All HTTP/2 requests MUST include exactly one valid value
-                            // for the ":method", ":scheme", and ":path" pseudo-header fields, unless they
-                            // are CONNECT requests." A pushed request is never CONNECT (§8.4 requires
-                            // safety/cacheability), and §8.4 — "The server MUST include a value in the
-                            // ":authority" pseudo-header field" — so all four are mandatory.
-                            bool missing_pseudo =
-                                !push->request.method || push->request.path.empty() || push->request.scheme.empty() || push->request.authority.empty();
-                            bool bad_method = push->request.method && *push->request.method != http::method::GET && *push->request.method != http::method::HEAD;
-                            // RFC 9113 §8.4 — "A client MUST treat a PUSH_PROMISE for which the server is
-                            // not authoritative as a stream error ... of type PROTOCOL_ERROR." (RFC 9113
-                            // §10.1 — "HTTP/2 relies on the HTTP definition of authority"; RFC 9110 §4.2.2
-                            // — scheme/host case-insensitive, default port omitted.)
-                            bool not_authoritative = false;
-                            if (!missing_pseudo && ctx.origin_scheme && ctx.origin_authority) {
-                                not_authoritative =
-                                    !http::detail::same_origin(push->request.scheme, push->request.authority, *ctx.origin_scheme, *ctx.origin_authority);
-                            }
-                            if (missing_pseudo || bad_method || not_authoritative) {
-                                ctx.rejected_pushes.insert(promised_stream_id);
-                                ctx.pushed_streams.erase(it);
-                                (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, promised_stream_id, NGHTTP2_PROTOCOL_ERROR);
-                                return 0;
-                            }
+                        auto id = frame->push_promise.promised_stream_id;
+                        auto fields = std::exchange(ctx.promise, {});
+                        if (!fields.method || (*fields.method != method::GET && *fields.method != method::HEAD) || fields.path.empty() ||
+                            fields.scheme.empty() || fields.authority.empty() || !ctx.origin_scheme || !ctx.origin_authority ||
+                            !http::detail::same_origin(fields.scheme, fields.authority, *ctx.origin_scheme, *ctx.origin_authority)) {
+                            check(nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, id, NGHTTP2_PROTOCOL_ERROR), "reject invalid push");
+                            return 0;
                         }
+                        auto promise = http::request{.method = *fields.method,
+                                                     .target = std::move(fields.path),
+                                                     .scheme = std::move(fields.scheme),
+                                                     .authority = std::move(fields.authority),
+                                                     .fields = std::move(fields.regular)};
+                        bool accepted = ctx.limits.accept_push ? ctx.limits.accept_push(promise, ctx.pending_pushes)
+                                                               : ctx.pending_pushes < ctx.limits.maximum_concurrent_streams;
+                        if (!accepted) {
+                            check(nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL), "decline push");
+                            return 0;
+                        }
+                        auto stream = std::make_shared<stream_data<Queue>>();
+                        stream->core.id = id;
+                        stream->promise = std::make_unique<request>(std::move(promise));
+                        ctx.core.streams.emplace(id, std::move(stream));
+                        ++ctx.pending_pushes;
                         return 0;
                     }
                     if (frame->hd.type == NGHTTP2_HEADERS) {
-                        if (auto push = ctx.pushed_streams.find(frame->hd.stream_id); push != ctx.pushed_streams.end()) {
-                            if (is_informational(push->second->status_code)) {
-                                push->second->response = {};
-                                push->second->status_code = {};
-                            } else {
-                                push->second->headers_done = true;
-                            }
-                        }
                         auto it = ctx.core.streams.find(frame->hd.stream_id);
                         if (it != ctx.core.streams.end()) {
                             // A stream locally reset for a malformed :status
@@ -222,6 +171,10 @@ export namespace http::v2 {
                                 it->second->core.status_code = {};
                             } else {
                                 it->second->core.headers_done = true;
+                                if (it->second->promise && !it->second->core.delivered && !it->second->core.status_code.empty()) {
+                                    it->second->core.delivered = true;
+                                    ctx.pushes.push_back(it->second);
+                                }
                                 // A request stream whose header section is complete becomes
                                 // deliverable: the server surfaces it (with a lazy body
                                 // reader) before the body arrives.
@@ -258,34 +211,6 @@ export namespace http::v2 {
                         ctx.goaway_error_code = frame->goaway.error_code;
                     }
                     if (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) {
-                        if (auto push_it = ctx.pushed_streams.find(frame->hd.stream_id); push_it != ctx.pushed_streams.end()) {
-                            // RFC 9113 §8.3.2 — "This pseudo-header field MUST be included in all
-                            // responses, including interim responses; otherwise, the response is
-                            // malformed (Section 8.1.1)." — a pushed response without a :status is
-                            // rejected with RST_STREAM instead of being delivered to take_push().
-                            if (push_it->second->status_code.empty()) {
-                                auto stream_id = frame->hd.stream_id;
-                                ctx.rejected_pushes.insert(stream_id);
-                                // A bad :status value was already rejected in
-                                // on_header_callback: the record is kept (locally
-                                // aborted, RST_STREAM already submitted) so the stream
-                                // close queues the typed abort instead of dropping the
-                                // push silently. Only a response that ended without any
-                                // :status is dropped outright here.
-                                if (!push_it->second->locally_aborted) {
-                                    ctx.pushed_streams.erase(push_it);
-                                    (void)nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_PROTOCOL_ERROR);
-                                }
-                                return 0;
-                            }
-                            push_it->second->complete = true;
-                            ctx.completed_pushes.push_back(completed_push{
-                                .stream_id = frame->hd.stream_id,
-                                .exchange = make_pushed_exchange(*push_it->second),
-                            });
-                            return 0;
-                        }
-
                         auto it = ctx.core.streams.find(frame->hd.stream_id);
                         if (it != ctx.core.streams.end()) {
                             // RFC 9113 §8.1 — "An HTTP response is complete after the server sends -- or
@@ -322,25 +247,16 @@ export namespace http::v2 {
                                                                         const std::uint8_t*, std::size_t, std::uint8_t,
                                                                         void*) noexcept -> int { return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE; });
 
-            // RFC 9113 §6.9 — "Flow control is directional with overall control
-            // provided by the receiver." Automatic WINDOW_UPDATE is disabled
-            // (create_session), so credit is returned only as the application consumes
-            // the buffered body (body_reader); a peer cannot outrun the reader and
-            // grow the staging buffer without bound. Push bodies are delivered
-            // atomically by design, so their credit returns immediately.
             nghttp2_session_callbacks_set_on_data_chunk_recv_callback(
                 cbs, [](nghttp2_session* session, std::uint8_t, std::int32_t stream_id, const std::uint8_t* data, std::size_t len, void* ud) -> int {
                     auto& ctx = *static_cast<session_context<Queue>*>(ud);
                     return http::detail::callback_boundary(ctx, NGHTTP2_ERR_CALLBACK_FAILURE, [&]() -> int {
-                        if (auto push_it = ctx.pushed_streams.find(stream_id); push_it != ctx.pushed_streams.end()) {
-                            auto bytes = std::as_bytes(std::span{data, len});
-                            push_it->second->body.insert(push_it->second->body.end(), bytes.begin(), bytes.end());
-                            static_cast<void>(nghttp2_session_consume(session, stream_id, len));
-                            return 0;
-                        }
-
                         auto it = ctx.core.streams.find(stream_id);
                         if (it != ctx.core.streams.end()) {
+                            if (it->second->credit_settled) {
+                                static_cast<void>(nghttp2_session_consume_connection(session, len));
+                                return 0;
+                            }
                             mark_stream_changed(ctx, stream_id);
                             auto bytes = std::as_bytes(std::span{data, len});
                             it->second->body.append(bytes);
@@ -352,40 +268,9 @@ export namespace http::v2 {
             nghttp2_session_callbacks_set_on_begin_headers_callback(cbs, [](nghttp2_session*, const nghttp2_frame* frame, void* ud) -> int {
                 auto& ctx = *static_cast<session_context<Queue>*>(ud);
                 return http::detail::callback_boundary(ctx, NGHTTP2_ERR_CALLBACK_FAILURE, [&]() -> int {
-                    if (frame->hd.type == NGHTTP2_PUSH_PROMISE) {
-                        auto promised_stream_id = frame->push_promise.promised_stream_id;
-                        if (ctx.rejected_pushes.contains(promised_stream_id))
-                            return 0;
-                        auto& push = ctx.pushed_streams[promised_stream_id];
-                        if (!push) {
-                            push = std::make_shared<push_data>();
-                            push->promised_stream_id = promised_stream_id;
-                            push->associated_stream_id = frame->hd.stream_id;
-                        }
-                        return 0;
-                    }
-
-                    if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_PUSH_RESPONSE) {
-                        // RFC 9113 §8.4.2 — "The response for a PUSH_PROMISE stream begins with a
-                        // HEADERS frame" on "a server-initiated stream that uses the promised stream
-                        // identifier."
-                        if (ctx.rejected_pushes.contains(frame->hd.stream_id))
-                            return 0;
-                        auto& push = ctx.pushed_streams[frame->hd.stream_id];
-                        if (!push) {
-                            push = std::make_shared<push_data>();
-                            push->promised_stream_id = frame->hd.stream_id;
-                        }
-                        // RFC 9113 §8.1.1 — interim (1xx) header blocks may precede the
-                        // final pushed response; only the final block is delivered, so
-                        // a new block after an interim one resets the accumulated
-                        // fields.
-                        if (is_informational(push->status_code)) {
-                            push->response = {};
-                            push->status_code = {};
-                        }
-                        return 0;
-                    }
+                    ctx.field_remaining = ctx.limits.maximum_field_section_size;
+                    if (frame->hd.type == NGHTTP2_PUSH_PROMISE)
+                        ctx.promise = {};
 
                     if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
                         auto sd = std::make_shared<stream_data<Queue>>();
@@ -400,29 +285,6 @@ export namespace http::v2 {
                 cbs, [](nghttp2_session* session, std::int32_t stream_id, std::uint32_t error_code, void* ud) -> int {
                     auto& ctx = *static_cast<session_context<Queue>*>(ud);
                     return http::detail::callback_boundary(ctx, NGHTTP2_ERR_CALLBACK_FAILURE, [&]() -> int {
-                        if (auto push_it = ctx.pushed_streams.find(stream_id); push_it != ctx.pushed_streams.end()) {
-                            push_it->second->closed = true;
-                            // RFC 9113 §6.4 — "RST_STREAM (type=0x3) ... contains a single
-                            // unsigned, 32-bit integer identifying the error code (Section
-                            // 7)" — a promised stream that closed without END_STREAM was
-                            // reset by the peer, and the peer's code is recorded so the
-                            // abort surfaces with RFC 9113 §8.7 retry semantics. A nonzero
-                            // code on a locally reset push (e.g. a malformed :status reset
-                            // with RST_STREAM PROTOCOL_ERROR per RFC 9113 §8.1.1) is not
-                            // attributed to the peer: locally_aborted still decides,
-                            // mirroring the request/response streams branch.
-                            push_it->second->aborted = !push_it->second->complete;
-                            bool reset_before_completion = push_it->second->aborted && !push_it->second->locally_aborted;
-                            if (reset_before_completion)
-                                push_it->second->peer_reset_code = error_code;
-                            if (push_it->second->aborted)
-                                ctx.aborted_pushes.push_back(aborted_push{
-                                    .stream_id = stream_id,
-                                    .peer_reset_code = push_it->second->peer_reset_code,
-                                    .local_reset_code = push_it->second->local_reset_code,
-                                });
-                            ctx.pushed_streams.erase(push_it);
-                        }
                         if (auto it = ctx.core.streams.find(stream_id); it != ctx.core.streams.end()) {
                             mark_stream_changed(ctx, stream_id);
                             it->second->core.closed = true;
@@ -442,7 +304,12 @@ export namespace http::v2 {
                             // application never consumed must return with the stream's
                             // death, or the connection window would shrink permanently.
                             auto leftover = it->second->body.remaining();
-                            if (leftover > 0) {
+                            if (it->second->promise && !it->second->core.delivered) {
+                                it->second->core.delivered = true;
+                                it->second->core.aborted = true;
+                                ctx.pushes.push_back(it->second);
+                            }
+                            if (leftover > 0 && !it->second->credit_settled && (!it->second->promise || it->second->core.aborted)) {
                                 static_cast<void>(nghttp2_session_consume_connection(session, leftover));
                                 it->second->credit_settled = true;
                             }
@@ -489,7 +356,16 @@ export namespace http::v2 {
         body_reader(const body_reader&) = delete;
         auto operator=(const body_reader&) -> body_reader& = delete;
         body_reader(body_reader&&) = default;
-        auto operator=(body_reader&&) -> body_reader& = default;
+        auto operator=(body_reader&& other) noexcept -> body_reader& {
+            if (this != &other) {
+                discard();
+                context_ = other.context_;
+                stream_ = std::move(other.stream_);
+                credit_ = other.credit_;
+            }
+            return *this;
+        }
+        ~body_reader() { discard(); }
 
         auto async_read(std::span<std::byte> buf, std::stop_token stop) -> http::detail::operation<std::size_t> {
             for (;;) {
@@ -518,6 +394,13 @@ export namespace http::v2 {
         }
 
     private:
+        void discard() noexcept {
+            if (stream_ && stream_->promise && !stream_->credit_settled && (!stream_->core.closed || !stream_->body.empty())) {
+                stream_->credit_settled = true;
+                credit_.discard(stream_->body.remaining(), stream_->core.closed);
+            }
+        }
+
         detail::session_context<Queue>* context_;
         std::shared_ptr<detail::stream_data<Queue>> stream_;
         detail::credit_return credit_;

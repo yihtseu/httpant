@@ -107,6 +107,14 @@ export namespace http::coroutine {
         co_return co_await client.request(std::move(head), empty);
     }
 
+    template <typename Client>
+        requires requires(Client& client) {
+            { client.receive_push() } -> http::detail::awaitable;
+        }
+    auto receive_push(Client& client) -> task<typename decltype(client.receive_push())::value_type> {
+        co_return co_await client.receive_push();
+    }
+
     template <typename Server>
         requires requires(Server& server) {
             { server.receive() } -> http::detail::awaitable;

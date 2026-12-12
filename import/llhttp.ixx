@@ -37,5 +37,6 @@ export inline constexpr const char* llhttp_methods[] = {
 #undef HTTPANT_METHOD
 };
 
+export using ::F_SKIPBODY;
 export using ::F_TRAILING;
 export using ::F_CHUNKED;

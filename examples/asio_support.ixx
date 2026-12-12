@@ -21,7 +21,8 @@ export namespace httpant::examples {
 
         class socket_operation_state : public std::enable_shared_from_this<socket_operation_state> {
         public:
-            socket_operation_state(asio::any_io_executor executor, std::function<void()> cancel) : executor_(std::move(executor)), cancel_(std::move(cancel)) {}
+            explicit socket_operation_state(asio::any_io_executor executor) : executor_(std::move(executor)) {}
+            auto slot() noexcept { return cancellation_.slot(); }
 
             void set_continuation(std::coroutine_handle<> continuation) {
                 std::scoped_lock lock(mutex_);
@@ -49,7 +50,7 @@ export namespace httpant::examples {
                     if (auto state = weak.lock()) {
                         std::scoped_lock lock(state->mutex_);
                         if (!state->completed_)
-                            state->cancel_();
+                            state->cancellation_.emit(asio::cancellation_type::all);
                     }
                 });
             }
@@ -94,7 +95,7 @@ export namespace httpant::examples {
         private:
             std::mutex mutex_;
             asio::any_io_executor executor_;
-            std::function<void()> cancel_;
+            asio::cancellation_signal cancellation_;
             std::coroutine_handle<> continuation_{};
             std::exception_ptr error_{};
             std::size_t result_{0};
@@ -160,17 +161,15 @@ export namespace httpant::examples {
 
         auto async_read(std::span<std::byte> buffer, std::stop_token stop) {
             auto socket = socket_;
-            auto state = std::make_shared<detail::socket_operation_state>(socket->get_executor(), [socket] {
-                std::error_code ignored;
-                socket->cancel(ignored);
-            });
+            auto state = std::make_shared<detail::socket_operation_state>(socket->get_executor());
             auto start = [socket, buffer](std::shared_ptr<detail::socket_operation_state> state) {
-                socket->async_read_some(asio::buffer(buffer.data(), buffer.size()), [state = std::move(state)](std::error_code ec, std::size_t bytes_read) {
-                    auto error = std::exception_ptr{};
-                    if (ec && ec != asio::error::eof)
-                        error = detail::failure(ec, "socket read failed");
-                    state->complete(std::move(error), ec == asio::error::eof ? 0 : bytes_read);
-                });
+                socket->async_read_some(asio::buffer(buffer.data(), buffer.size()),
+                                        asio::bind_cancellation_slot(state->slot(), [state](std::error_code ec, std::size_t bytes_read) {
+                                            auto error = std::exception_ptr{};
+                                            if (ec && ec != asio::error::eof)
+                                                error = detail::failure(ec, "socket read failed");
+                                            state->complete(std::move(error), ec == asio::error::eof ? 0 : bytes_read);
+                                        }));
             };
             return detail::socket_operation{std::move(state), stop, std::move(start)};
         }
@@ -179,13 +178,10 @@ export namespace httpant::examples {
 
         auto async_write(std::span<const std::byte> buffer, bool fin, std::stop_token stop) {
             auto socket = socket_;
-            auto state = std::make_shared<detail::socket_operation_state>(socket->get_executor(), [socket] {
-                std::error_code ignored;
-                socket->cancel(ignored);
-            });
+            auto state = std::make_shared<detail::socket_operation_state>(socket->get_executor());
             auto start = [socket, buffer, fin](std::shared_ptr<detail::socket_operation_state> state) {
                 asio::async_write(*socket, asio::buffer(buffer.data(), buffer.size()),
-                                  [socket, state = std::move(state), fin](std::error_code ec, std::size_t bytes_written) {
+                                  asio::bind_cancellation_slot(state->slot(), [socket, state, fin](std::error_code ec, std::size_t bytes_written) {
                                       auto error = std::exception_ptr{};
                                       if (ec) {
                                           error = detail::failure(ec, "socket write failed");
@@ -196,7 +192,7 @@ export namespace httpant::examples {
                                               error = detail::failure(shutdown_error, "socket shutdown failed");
                                       }
                                       state->complete(std::move(error), bytes_written);
-                                  });
+                                  }));
             };
             return detail::socket_operation{std::move(state), stop, std::move(start)};
         }

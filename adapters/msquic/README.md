@@ -14,6 +14,11 @@ http::quic::connection<> transport{scheduler, local, credentials};
 http::v3::client client{transport};
 ```
 
+The adapter reads MsQuic’s ideal send buffer size and follows updates for
+each stream. It holds send buffers until completion and suspends writes
+when the window is full. Direct stream users advance by `result.accepted`
+and resubmit the remaining bytes with the same FIN intent.
+
 The adapter links `msquic` itself and exports the `httpant-msquic` target:
 
 ```cmake

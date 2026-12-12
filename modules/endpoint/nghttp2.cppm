@@ -20,6 +20,7 @@ export namespace http::v2 {
 
         template <template <class> class Queue>
         inline auto create_session(endpoint_role role, session_context<Queue>& context, const configuration& configuration) -> session_handle {
+            context.limits = configuration;
             auto callbacks = create_callbacks<Queue>();
 
             nghttp2_option* raw_option = nullptr;
@@ -162,9 +163,20 @@ export namespace http::v2 {
                 co_await write_pending();
             }
 
-            // RFC 9113 §6.9 — return flow-control credit as the application consumes
-            // body bytes. nghttp2_session_consume cannot fail here: the stream id is
-            // nonzero and automatic WINDOW_UPDATE is disabled (create_session).
+            void discard_push(std::int32_t id, std::size_t remaining, bool closed) noexcept {
+                if (context_.core.connection_error || scope_.stop_requested())
+                    return;
+                try {
+                    if (remaining)
+                        check(nghttp2_session_consume_connection(session_.get(), remaining), "discard push body");
+                    if (!closed)
+                        check(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL), "cancel push");
+                    scope_.spawn(flush_credit());
+                } catch (...) {
+                    fail_connection(std::current_exception());
+                }
+            }
+
             auto return_credit(std::int32_t stream_id, std::size_t n) -> http::detail::operation<void> {
                 static_cast<void>(nghttp2_session_consume(session_.get(), stream_id, n));
                 return flush_credit();
@@ -207,6 +219,13 @@ export namespace http::v2 {
             auto update_settings(std::span<const setting> settings) -> http::detail::operation<settings_ticket> {
                 auto entries = make_settings(settings);
                 check(nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, entries.data(), entries.size()), "submit_settings");
+                for (const auto& setting : settings)
+                    if (setting.name == setting_name::enable_push)
+                        context_.limits.enable_push = setting.value != 0;
+                    else if (setting.name == setting_name::maximum_concurrent_streams)
+                        context_.limits.maximum_concurrent_streams = setting.value;
+                    else if (setting.name == setting_name::maximum_field_section_size)
+                        context_.limits.maximum_field_section_size = setting.value;
                 auto ticket = reserve_settings_ticket(context_);
                 co_await flush();
                 co_return ticket;
@@ -428,7 +447,13 @@ export namespace http::v2 {
                 throw_stream_abort(*sd);
             }
             for (;;) {
+                auto pending = bridge.pending();
                 auto body_eof = co_await bridge.refill();
+                if (!pending && !outbound.length.accept(bridge.pending())) {
+                    check(nghttp2_submit_rst_stream(session, NGHTTP2_FLAG_NONE, stream_id, NGHTTP2_INTERNAL_ERROR), "reset invalid body");
+                    co_await runtime.flush();
+                    throw usage_error("body length does not match content-length");
+                }
                 while (!body_eof && !send_window_available(session, stream_id)) {
                     if (!ctx.core.outbound_bodies.contains(stream_id)) {
                         throw_stream_abort(*sd);
