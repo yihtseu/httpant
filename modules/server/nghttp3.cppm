@@ -75,6 +75,7 @@ export namespace http::v3 {
                     // RFC 9114 §8 — "QUIC allows the application to abruptly
                     // terminate (reset) that stream and communicate a reason."
                     throw protocol_error{error_info{
+                                             .scope = error_scope::stream,
                                              .condition = error_condition::stream_reset,
                                              .exchange_identity = static_cast<std::uint64_t>(stream->core.id),
                                              .library_code = std::nullopt,
@@ -107,7 +108,25 @@ export namespace http::v3 {
             };
         }
 
+        auto inform(const exchange_token& token, http::response head) -> http::detail::operation<void> {
+            token.check_owner(*this);
+            if (!token.valid() || token.handle()->core.closed || token.handle()->core.aborted)
+                throw usage_error("http/3: inactive exchange");
+            if (ctx_.core.connection_error)
+                std::rethrow_exception(ctx_.core.connection_error);
+            http::detail::validate_inform(head);
+            http::detail::prepare_response(head, *token.handle()->core.decoded.method);
+            std::array<char, 3> status;
+            auto fields = http::detail::response_fields(head, status, detail::make_nv);
+            auto id = token.handle()->core.id;
+            detail::check_outbound_field_section(ctx_, fields);
+            detail::check(nghttp3_conn_submit_info(conn_.get(), id, fields.data(), fields.size()), "submit_info");
+            co_await runtime_.flush();
+        }
+
         template <body_stream Body> auto respond(exchange_token token, http::response res, Body& body) -> http::detail::operation<void> {
+            if (is_informational(res.status))
+                throw usage_error("http/3: respond requires a final status");
             if (!token.valid())
                 throw usage_error("http/3: invalid exchange token");
             // A token minted by another server must not respond on this
@@ -129,15 +148,11 @@ export namespace http::v3 {
             // body is dropped and the outbound body is already at eof, which
             // submits no data reader and emits no DATA frames.
             auto request_method = *stream->core.decoded.method;
+            http::detail::prepare_response(res, request_method);
             auto allows_body = http::response_has_body(request_method, res.status);
 
             std::array<char, 3> status;
-            auto* status_end = std::to_chars(status.data(), status.data() + status.size(), res.status.code()).ptr;
-            std::vector<nghttp3_nv> nva;
-            nva.reserve(res.fields.size() + 1);
-            nva.push_back(detail::make_nv(":status", {status.data(), status_end}));
-            for (const auto& field : res.fields)
-                nva.push_back(detail::make_nv(field.name, field.value));
+            auto nva = http::detail::response_fields(res, status, detail::make_nv);
             detail::check_outbound_field_section(ctx_, nva);
 
             auto outbound_body = std::make_shared<detail::outbound_body_state<Queue>>();
@@ -148,11 +163,22 @@ export namespace http::v3 {
                 co_await detail::fill_outbound_body(body, *outbound_body);
             else
                 outbound_body->eof = true;
+            if (ctx_.core.connection_error)
+                std::rethrow_exception(ctx_.core.connection_error);
+            if (stream->core.closed)
+                throw protocol_error{error_info{
+                                         .scope = error_scope::stream,
+                                         .condition = error_condition::stream_reset,
+                                         .exchange_identity = static_cast<std::uint64_t>(stream_id),
+                                         .library_code = std::nullopt,
+                                     },
+                                     reset_stream{stream->close_error_code}, "http/3: request closed while preparing response"};
             nghttp3_data_reader reader{.read_data = &detail::read_outbound_body<Queue>};
             detail::check(nghttp3_conn_submit_response(conn_.get(), stream_id, nva.data(), nva.size(), outbound_body->eof ? nullptr : &reader),
                           "submit_response");
             // Registered even without content: the FIN acknowledgement and the
             // stream's end reach the exchange through it.
+            guard.submitted = true;
             ctx_.core.outbound_bodies[stream_id] = outbound_body;
             if (!outbound_body->eof) {
                 // RFC 9114 §4.1 — response content is sent as DATA frames on the
@@ -161,14 +187,25 @@ export namespace http::v3 {
                 detail::check(nghttp3_conn_set_stream_user_data(conn_.get(), stream_id, outbound_body.get()), "set_stream_user_data");
             }
             co_await detail::pump_outbound_body(body, *outbound_body, stream_id, conn_.get(), runtime_);
+            guard.disarm();
             // The response is out once the peer acknowledges its FIN: closing
             // the connection earlier would discard what the peer has not received.
-            // A stream or connection that ends first ends the exchange too; the
-            // peer may well have read the response before closing.
-            co_await http::detail::park_until{outbound_body->ack_waiter,
-                                              [this, &outbound_body] { return outbound_body->finished || ctx_.core.connection_error; }};
+            co_await http::detail::park_until{outbound_body->ack_waiter, [this, &outbound_body] {
+                                                  return outbound_body->fin_acknowledged || outbound_body->reset || ctx_.core.connection_error;
+                                              }};
             ctx_.core.outbound_bodies.erase(stream_id);
-            guard.disarm();
+            if (!outbound_body->fin_acknowledged) {
+                if (ctx_.core.connection_error)
+                    std::rethrow_exception(ctx_.core.connection_error);
+                auto code = *outbound_body->reset;
+                throw protocol_error{error_info{
+                                         .scope = error_scope::stream,
+                                         .condition = error_condition::stream_reset,
+                                         .exchange_identity = static_cast<std::uint64_t>(stream_id),
+                                         .library_code = std::nullopt,
+                                     },
+                                     reset_stream{code}, std::format("http/3: response stream aborted (0x{:x})", code)};
+            }
         }
 
         auto start() -> http::detail::operation<void> { return runtime_.start(); }

@@ -48,8 +48,11 @@ namespace httpant::testing {
                 },
                 body)));
 
-            expect(!wire.contains("content-length:"sv));
+            expect(wire.ends_with("content-length: 0\r\n\r\n"sv));
             expect(!wire.ends_with("\r\n\r\nreset-me"sv));
+            auto chunked = http::response{.status = 205, .fields = {{"transfer-encoding", "chunked"}}};
+            auto encoded = bytes_to_string(run_sync(http::v1::serialize(chunked)));
+            expect(encoded.ends_with("\r\n\r\n0\r\n\r\n"sv));
         };
 
         // RFC 9110 §9.3.8 — "A client MUST NOT send content in a TRACE request."
@@ -73,6 +76,19 @@ namespace httpant::testing {
         // not expect one." A 100 (Continue) is skipped and the final 200 is the
         // one returned to the caller.
         "informational_responses_do_not_end_the_exchange"_test = [] {
+            pipe c2s, s2c;
+            mock_stream transport{.input = c2s, .output = s2c};
+            push_text(c2s, "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n");
+            http::v1::server<mock_stream> server{transport};
+            auto incoming = run_sync(http::coroutine::receive(server));
+            run_sync(http::coroutine::inform(server, incoming.token, http::response{.status = 103}));
+            run_sync(http::coroutine::respond(server, std::move(incoming.token), http::response{.status = 205}));
+            auto wire = bytes_to_string(s2c.buffer);
+            expect(wire.starts_with("HTTP/1.1 103 "sv));
+            expect(wire.contains("\r\n\r\nHTTP/1.1 205 "sv));
+            expect(wire.ends_with("content-length: 0\r\n\r\n"sv));
+            expect(!server.should_close());
+
             http1_client_fixture fixture;
             fixture.queue_response("HTTP/1.1 100 Continue\r\n\r\n"
                                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal");

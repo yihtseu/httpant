@@ -4,3 +4,4 @@ docs/
 memories/
 **/.DS_Store
 CMakeUserPresets.json
+.clice/

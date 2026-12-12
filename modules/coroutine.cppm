@@ -120,6 +120,11 @@ export namespace http::coroutine {
             return detail::invoke_owned<value>([&server] { return server.receive(); });
     }
 
+    template <typename Server, typename Token>
+    auto inform(Server& server, Token& token, http::response head) -> task<void> {
+        co_await server.inform(token, std::move(head));
+    }
+
     template <typename Server, typename Token, http::body_stream Body>
         requires requires(Server& server, Token token, http::response head, Body& body) {
             { server.respond(std::move(token), std::move(head), body) } -> http::detail::awaitable;

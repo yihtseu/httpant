@@ -56,6 +56,7 @@ export namespace native_io {
         request** registered_previous = nullptr;
         request* active_next = nullptr;
         request** active_previous = nullptr;
+        bool required_post = false;
         bool rejected = false;
         bool cancel_sent = false;
         bool cancel_acknowledged = false;

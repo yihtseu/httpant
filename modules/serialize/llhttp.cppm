@@ -30,9 +30,12 @@ export namespace http::v1 {
             for (const auto& h : fields) {
                 if (has_crlf_nul(h.name) || has_crlf_nul(h.value))
                     throw usage_error("http/1.1: CR/LF/NUL in outbound field name or value");
+                if (!http::detail::is_token(h.name))
+                    throw usage_error("http/1.1: invalid outbound field name");
             }
         }
 
+        [[nodiscard]] inline auto content_length_of(const headers& fields) -> std::uint64_t;
     } // namespace detail
 
     // ─── Head serialization (RFC 9112 §3, §4) ─────────────────────
@@ -70,6 +73,9 @@ export namespace http::v1 {
         if (req.method != method::CONNECT && find_header(req.fields, "alpn"))
             throw usage_error("http/1.1: ALPN header in non-CONNECT request");
         detail::validate_outbound_fields(req.fields);
+        detail::validate_transfer_encoding(req.fields);
+        if (find_header(req.fields, "content-length"))
+            static_cast<void>(detail::content_length_of(req.fields));
 
         // RFC 9112 §3 — request-line = method SP request-target SP HTTP-version.
         // Built once, at its final size.
@@ -95,7 +101,16 @@ export namespace http::v1 {
         return raw;
     }
 
-    inline auto serialize_head(const response& res) -> std::vector<std::byte> {
+    inline auto serialize_head(const response& res, method request_method = method::GET) -> std::vector<std::byte> {
+        bool tunnel = request_method == method::CONNECT && is_successful(res.status);
+        bool length = find_header(res.fields, "content-length").has_value();
+        bool transfer = find_header(res.fields, "transfer-encoding").has_value();
+        if ((is_informational(res.status) || res.status == 204 || tunnel) && (length || transfer))
+            throw usage_error("http/1.1: framing fields forbidden for this response");
+        detail::validate_transfer_encoding(res.fields);
+        bool reset = res.status == 205 && !tunnel && request_method != method::HEAD;
+        if (length && detail::content_length_of(res.fields) != 0 && reset)
+            throw usage_error("http/1.1: 205 requires zero content length");
         // RFC 9110 §15.1 — reason-phrase = 1*( HTAB / SP / VCHAR / obs-text ); a
         // CR/LF/NUL here would inject a new status line or header section.
         if (detail::has_crlf_nul(res.reason))
@@ -116,6 +131,8 @@ export namespace http::v1 {
         detail::append_text(raw, " ");
         detail::append_text(raw, reason);
         detail::append_text(raw, "\r\n");
+        if (reset && !length && !transfer)
+            detail::append_text(raw, "content-length: 0\r\n");
         for (auto& h : res.fields) {
             detail::append_text(raw, h.name);
             detail::append_text(raw, ": ");
@@ -130,12 +147,6 @@ export namespace http::v1 {
 
         // How a streaming body is framed on the wire.
         enum class framing : std::uint8_t { none, content_length, chunked };
-
-        // Forward declaration: defined below with the other Content-Length helpers,
-        // but request_framing needs the numeric value to tell a zero-length
-        // declaration (no content) from one that declares content.
-        [[nodiscard]] inline auto content_length_of(const headers& fields) -> std::uint64_t;
-
         // RFC 9112 §6.3 — the body length of a request is delimited by Content-Length
         // or chunked; TRACE never has a body (RFC 9110 §9.3.8).
         [[nodiscard]] inline auto request_framing(const request& req) -> framing {
@@ -161,12 +172,7 @@ export namespace http::v1 {
             return framing::none;
         }
 
-        // RFC 9112 §6.3 — a response body is delimited by Content-Length or chunked;
-        // a status that terminates at the header section has none.
         [[nodiscard]] inline auto response_framing(const response& res) -> framing {
-            validate_transfer_encoding(res.fields);
-            if (!status_allows_body(res.status))
-                return framing::none;
             if (find_header(res.fields, "transfer-encoding"))
                 return framing::chunked;
             if (find_header(res.fields, "content-length"))
@@ -331,40 +337,29 @@ export namespace http::v1 {
             }
 
             auto data = serialize_head(head);
-            co_await http::detail::write_all(transport, std::span<const std::byte>{data.data(), data.size()});
-
             auto content_length = (f == framing::content_length) ? content_length_of(head.fields) : 0;
+            co_await http::detail::write_all(transport, std::span<const std::byte>{data});
             co_await stream_body(transport, body, f, content_length, false);
         }
 
         template <byte_stream S, body_stream Body> inline auto write_response(S& transport, const response& head, Body& body) -> http::detail::operation<void> {
             auto data = serialize_head(head);
-            co_await http::detail::write_all(transport, std::span<const std::byte>{data.data(), data.size()});
-
             auto f = response_framing(head);
             auto content_length = (f == framing::content_length) ? content_length_of(head.fields) : 0;
-            // RFC 9112 §6.3 item 8 — a response whose status allows a body but that
-            // has neither Content-Length nor Transfer-Encoding is close-delimited:
-            // its body bytes follow the header section until the connection closes. A
-            // status that terminates at the header section (1xx/204/205/304) has its
-            // body suppressed instead.
-            bool close_delimited = (f == framing::none) && status_allows_body(head.status);
+            co_await http::detail::write_all(transport, std::span<const std::byte>{data});
+            bool close_delimited = f == framing::none;
             co_await stream_body(transport, body, f, content_length, close_delimited);
         }
 
-        // RFC 9110 §9.3.2 — a HEAD response "MUST NOT send content in such a response";
-        // a Content-Length field still describes the content a GET would have sent and
-        // is preserved verbatim. RFC 9110 §9.3.6 — a successful CONNECT response
-        // has no content either. Only the head is written, so no body framing is
-        // applied or validated.
-        template <byte_stream S> inline auto write_response_head(S& transport, const response& head) -> http::detail::operation<void> {
-            // RFC 9112 §6.1 — "A sender MUST NOT send a Content-Length header field
-            // in any message that contains a Transfer-Encoding header field." The
-            // bodyless response path bypasses write_response/response_framing, so the
-            // invariant is re-asserted here for HEAD, CONNECT, 1xx, 204, and 304
-            // responses as well.
-            validate_transfer_encoding(head.fields);
-            auto data = serialize_head(head);
+        inline auto empty_response(const response& head, method request_method) -> std::vector<std::byte> {
+            auto data = serialize_head(head, request_method);
+            if (head.status == 205 && request_method != method::HEAD && find_header(head.fields, "transfer-encoding"))
+                finish_framing(data, framing::chunked, 0);
+            return data;
+        }
+
+        template <byte_stream S> inline auto write_response_head(S& transport, const response& head, method request_method) -> http::detail::operation<void> {
+            auto data = empty_response(head, request_method);
             co_await http::detail::write_all(transport, std::span<const std::byte>{data.data(), data.size()});
         }
 
@@ -408,12 +403,12 @@ export namespace http::v1 {
         }
 
         template <body_stream Body> inline auto serialize_response(const response& head, Body& body) -> http::detail::operation<std::vector<std::byte>> {
+            if (!status_allows_body(head.status))
+                co_return empty_response(head, method::GET);
             auto body_buf = co_await drain_body(body);
             auto f = response_framing(head);
             http::response effective = head;
-            // RFC 9110 §15 — a status that terminates at the header section (1xx, 204,
-            // 205, 304) never has content, so no Content-Length is inferred.
-            if (f == framing::none && status_allows_body(head.status) && !body_buf.empty()) {
+            if (f == framing::none && !body_buf.empty()) {
                 effective.fields.push_back({"content-length", std::to_string(body_buf.size())});
                 f = framing::content_length;
             }

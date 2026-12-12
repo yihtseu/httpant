@@ -124,7 +124,9 @@ namespace {
         std::array<int, 4> storage{};
         auto bytes = io::buffer(storage);
         io::const_buffer immutable = bytes;
+        // NOLINTNEXTLINE(bugprone-sizeof-container): sizeof measures the storage bytes here
         require(bytes.size() == sizeof storage && immutable.data() == storage.data(), "TS buffers use byte sizes");
+        // NOLINTNEXTLINE(bugprone-sizeof-container): sizeof measures the storage bytes here
         require((bytes + 5).size() == sizeof storage - 5 && (immutable + 100).size() == 0, "TS buffer offset");
         require(io::buffer_sequence_end(bytes) - io::buffer_sequence_begin(bytes) == 1, "single-buffer sequence");
     }
@@ -328,7 +330,7 @@ namespace {
             void set_error(std::exception_ptr) noexcept { set_stopped(); }
         };
         using state_type = stdexec::connect_result_t<decltype(stdexec::schedule(scheduler)), receiver>;
-        alignas(state_type) std::byte storage[sizeof(state_type)];
+        alignas(state_type) std::byte storage[sizeof(state_type)]{};
         auto state() noexcept -> state_type& { return *std::launder(reinterpret_cast<state_type*>(storage)); }
         ~post_chain() {
             if (live)

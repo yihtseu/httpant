@@ -65,6 +65,7 @@ export namespace http::v2 {
 
     namespace detail {
 
+        // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): constant cannot overflow
         inline constexpr std::size_t io_buffer_size = 16 * 1024;
 
         struct callbacks_deleter {
@@ -191,6 +192,7 @@ export namespace http::v2 {
                 auto code = *peer_reset_code;
                 throw http::detail::make_protocol_error<error_prefix>(
                     error_info{
+                        .scope = error_scope::stream,
                         .condition = error_condition::stream_reset,
                         .exchange_identity = static_cast<std::uint64_t>(stream_id),
                         .library_code = std::nullopt,
@@ -201,6 +203,7 @@ export namespace http::v2 {
                 auto code = *local_reset_code;
                 throw http::detail::make_protocol_error<error_prefix>(
                     error_info{
+                        .scope = error_scope::stream,
                         .condition = error_condition::malformed_message,
                         .exchange_identity = static_cast<std::uint64_t>(stream_id),
                         .library_code = std::nullopt,
@@ -254,6 +257,7 @@ export namespace http::v2 {
             // The engine outlives the reader that holds this call: the connection owns
             // both the runtime and the stream.
             template <typename Engine> credit_return(Engine& engine, std::int32_t stream_id) noexcept {
+                // NOLINTNEXTLINE(bugprone-sizeof-container): fixed-size storage, not a container size
                 static_assert(sizeof(slot<Engine>) <= sizeof(target_));
                 static_assert(alignof(slot<Engine>) <= alignof(void*));
                 ::new (static_cast<void*>(target_.data())) slot<Engine>{&engine, stream_id};
@@ -299,6 +303,7 @@ export namespace http::v2 {
         auto read_outbound_body(nghttp2_session*, std::int32_t, std::uint8_t*, std::size_t, std::uint32_t*, nghttp2_data_source*, void*) -> nghttp2_ssize;
 
         struct push_data {
+            bool headers_done{false};
             std::int32_t promised_stream_id{0};
             std::int32_t associated_stream_id{0};
             bool complete{false};

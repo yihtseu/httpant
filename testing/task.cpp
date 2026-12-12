@@ -55,6 +55,7 @@ namespace httpant::testing {
             } catch (const http::usage_error&) {
                 rejected = true;
             }
+            // NOLINTNEXTLINE(bugprone-use-after-move): with_stop rejects without consuming child
             expect(rejected && !child.done());
             rejected = false;
             std::stop_token stop;
@@ -63,6 +64,7 @@ namespace httpant::testing {
             } catch (const http::usage_error&) {
                 rejected = true;
             }
+            // NOLINTNEXTLINE(bugprone-use-after-move): with_stop rejects without consuming child
             expect(rejected && !child.done());
         };
 

@@ -169,6 +169,7 @@ namespace {
             double elapsed = 0;
             app::run(context, workload(scheduler, lanes, scenario, iterations, false, config.timer, elapsed), config.timeout);
             auto estimate = std::ceil(double(iterations) * config.seconds * 1.1 / std::max(elapsed, 1e-9));
+            // NOLINTNEXTLINE(bugprone-integer-division): the estimate only needs rough magnitude
             app::require(estimate < double(std::numeric_limits<std::size_t>::max() / config.concurrency), "sample duration requires too many iterations");
             iterations = std::max(iterations, static_cast<std::size_t>(estimate));
             for (auto& state : lanes) {

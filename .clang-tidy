@@ -1,0 +1,93 @@
+---
+# Project style: lower_case names everywhere except template parameters,
+# private members end with `_`, no preprocessor beyond the minimal includes.
+# Disabled on purpose: explicit `{}` member initializers are intended,
+# `errc{}` means success, POSIX flags are signed ints, `auto f() -> T` is
+# used for non-void functions only. `http::stopped` is a control-flow
+# exception, and consteval constructors throw string literals to fail
+# constant evaluation.
+Checks: >
+  -*,
+  bugprone-*,
+  cppcoreguidelines-macro-usage,
+  misc-unused-using-decls,
+  misc-redundant-expression,
+  modernize-*,
+  performance-*,
+  readability-identifier-naming,
+  readability-container-size-empty,
+  readability-redundant-*,
+  -readability-redundant-member-init,
+  -readability-redundant-declaration,
+  readability-simplify-boolean-expr,
+  readability-static-accessed-through-instance,
+  readability-make-member-function-const,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-exception-escape,
+  -bugprone-narrowing-conversions,
+  -bugprone-unchecked-optional-access,
+  -modernize-use-trailing-return-type,
+  -modernize-use-nodiscard,
+  -modernize-avoid-c-arrays,
+  -modernize-use-designated-initializers,
+  -performance-enum-size,
+  -bugprone-signed-bitwise,
+  -bugprone-throwing-static-initialization,
+  -bugprone-std-namespace-modification,
+  -bugprone-invalid-enum-default-initialization,
+  -bugprone-std-exception-baseclass,
+
+WarningsAsErrors: ""
+
+HeaderFilterRegex: "(adapters|bench|examples|modules|testing)/.*"
+
+CheckOptions:
+  - key: readability-identifier-naming.NamespaceCase
+    value: lower_case
+  - key: readability-identifier-naming.ClassCase
+    value: lower_case
+  - key: readability-identifier-naming.StructCase
+    value: lower_case
+  - key: readability-identifier-naming.UnionCase
+    value: lower_case
+  - key: readability-identifier-naming.EnumCase
+    value: lower_case
+  - key: readability-identifier-naming.EnumConstantCase
+    value: lower_case
+  - key: readability-identifier-naming.TypeAliasCase
+    value: lower_case
+  # Short aliases standing in for template arguments: `using T = ...`.
+  - key: readability-identifier-naming.TypeAliasIgnoredRegexp
+    value: "^[A-Z][A-Za-z]*$"
+  - key: readability-identifier-naming.ConceptCase
+    value: lower_case
+  - key: readability-identifier-naming.FunctionCase
+    value: lower_case
+  - key: readability-identifier-naming.VariableCase
+    value: lower_case
+  - key: readability-identifier-naming.ParameterCase
+    value: lower_case
+  - key: readability-identifier-naming.PublicMemberCase
+    value: lower_case
+  # Awaiter state kept public with the private suffix, and camelCase wire fields (LSP).
+  - key: readability-identifier-naming.PublicMemberIgnoredRegexp
+    value: "^([a-z0-9_]+_|[a-z]+([A-Z][a-z0-9]*)+)$"
+  - key: readability-identifier-naming.PrivateMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.PrivateMemberSuffix
+    value: _
+  - key: readability-identifier-naming.ProtectedMemberCase
+    value: lower_case
+  - key: readability-identifier-naming.ProtectedMemberSuffix
+    value: _
+  - key: readability-identifier-naming.TemplateParameterCase
+    value: CamelCase
+  - key: readability-identifier-naming.TypeTemplateParameterIgnoredRegexp
+    value: "^[A-Z]$"
+  - key: readability-identifier-naming.ValueTemplateParameterCase
+    value: CamelCase
+  - key: readability-identifier-naming.MacroDefinitionCase
+    value: UPPER_CASE
+  - key: performance-unnecessary-value-param.AllowedTypes
+    value: "std::shared_ptr;std::function"
+...

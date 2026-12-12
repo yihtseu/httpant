@@ -41,6 +41,7 @@ namespace {
         auto text = std::format("{:%Y%m%d%H%M%S}Z", time);
         output[0] = 0x18;
         output[1] = static_cast<unsigned char>(text.size());
+        // NOLINTNEXTLINE(bugprone-not-null-terminated-result): DER field with explicit length, not a C string
         std::memcpy(output + 2, text.data(), text.size());
         size = static_cast<int>(text.size() + 2);
     }

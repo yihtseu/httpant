@@ -222,7 +222,8 @@ namespace native_io {
                 else if (result < 0)
                     r->error = std::error_code{-result, std::generic_category()};
                 else if (r->kind == operation::readable)
-                    r->result = (result & POLLIN && r->events & 1 ? 1 : 0) | (result & POLLOUT && r->events & 2 ? 2 : 0) | (result & POLLERR ? 4 : 0);
+                    r->result = (result & (POLLIN | POLLHUP) && r->events & 1 ? 1 : 0) | (result & POLLOUT && r->events & 2 ? 2 : 0) |
+                                (result & POLLERR || ((result & POLLHUP) && !(r->events & 1)) ? 4 : 0);
                 else if (r->kind == operation::receive || r->kind == operation::receive_from) {
                     if (r->kind == operation::receive_from)
                         r->address.length = datagram(*r).message.msg_namelen;

@@ -129,8 +129,11 @@ namespace httpant::testing::execution {
 
             auto incoming = receive.take();
             static_cast<void>(run_sync(drain_body(incoming.body)));
+            auto interim = stdexec::sync_wait(stdexec::just(std::move(incoming.token), http::response{.status = 103}) | http::execution::inform(server));
+            route_response();
+            expect(!request.done());
             auto response_body = make_body("generic-body");
-            auto response = launch(http::execution::respond(server, std::move(incoming.token),
+            auto response = launch(http::execution::respond(server, std::move(std::get<0>(interim.value())),
                                                             http::response{.status = 200, .reason = {}, .fields = {{"content-length", "12"}}}, response_body));
             route_response();
             response.take();

@@ -65,36 +65,6 @@ export namespace http::v3 {
             return value;
         }
 
-        // RFC 9114 §7.1 — "All frames have the following format: HTTP/3 Frame Format { Type (i), Length (i), Frame Payload (..) }"
-        struct parsed_frame {
-            std::uint64_t type{0};
-            std::vector<std::byte> payload{};
-            std::vector<std::byte> raw{};
-        };
-
-        inline auto try_pop_frame(std::vector<std::byte>& buffer, parsed_frame& frame) -> bool {
-            std::size_t type_len = 0;
-            std::uint64_t type = 0;
-            if (!try_decode_varint(span_bytes(buffer), type_len, type))
-                return false;
-
-            std::size_t length_len = 0;
-            std::uint64_t payload_length = 0;
-            auto rest = span_bytes(buffer).subspan(type_len);
-            if (!try_decode_varint(rest, length_len, payload_length))
-                return false;
-
-            auto frame_length = type_len + length_len + static_cast<std::size_t>(payload_length);
-            if (buffer.size() < frame_length)
-                return false;
-
-            frame.type = type;
-            frame.raw.assign(buffer.begin(), buffer.begin() + frame_length);
-            frame.payload.assign(buffer.begin() + type_len + length_len, buffer.begin() + frame_length);
-            buffer.erase(buffer.begin(), buffer.begin() + frame_length);
-            return true;
-        }
-
         // Forwards bytes on |stream_id| into the nghttp3 conn and returns the number
         // of bytes nghttp3 reports as consumed. nghttp3_conn_read_stream's return
         // value is the amount the application may grant as QUIC flow-control credit,
@@ -134,21 +104,6 @@ export namespace http::v3 {
                                                     std::format("malformed message on stream {} ({})", stream_id, nghttp3_strerror(liberr)));
                 }
                 if (fin && liberr == NGHTTP3_ERR_H3_FRAME_UNEXPECTED) {
-                    // RFC 9114 §7.1 — "When a stream terminates cleanly, if the last
-                    // frame on the stream was truncated, this MUST be treated as a
-                    // connection error of type H3_FRAME_ERROR." httpant forwards only
-                    // complete frames to nghttp3 (process_request_stream pops frames
-                    // from its local buffer first), so nghttp3 never observes a last
-                    // frame truncated by FIN here — that case is intercepted locally
-                    // and already closes the connection with H3_FRAME_ERROR. The
-                    // remaining fin-time frame error is H3_FRAME_UNEXPECTED, which
-                    // nghttp3 reports when FIN arrives before any frame starts: the
-                    // stream terminates at a frame boundary without a complete
-                    // message and keeps the §4.1 / §4.1.2 stream errors (see
-                    // make_incomplete_message_error). A mid-stream frame violation is
-                    // reported with fin == false and stays a connection error
-                    // (RFC 9114 §4.1 — "Receipt of an invalid sequence of frames MUST
-                    // be treated as a connection error of type H3_FRAME_UNEXPECTED").
                     throw make_incomplete_message_error(ctx, conn, stream_id, liberr);
                 }
                 // RFC 9114 §8 — any other negative return means the whole connection
@@ -161,6 +116,7 @@ export namespace http::v3 {
                                      ? error_condition::compression_failure
                                      : error_condition::library_failure;
                 throw protocol_error{error_info{
+                                         .scope = error_scope::connection,
                                          .condition = condition,
                                          .exchange_identity = std::nullopt,
                                          .library_code = liberr,
@@ -172,162 +128,79 @@ export namespace http::v3 {
         }
 
         template <template <class> class Queue>
-        inline auto process_control_stream(conn_context<Queue>& ctx, nghttp3_conn* conn, std::int64_t stream_id, stream_input_state& input) -> std::size_t {
-            std::vector<std::byte> forward;
+        inline auto process_frames(conn_context<Queue>& ctx, nghttp3_conn* conn, std::int64_t id, stream_input_state& input) -> std::size_t {
+            auto bytes = span_bytes(input.buffer);
+            auto control = input.kind == stream_kind::control;
             std::size_t consumed = 0;
-            while (true) {
-                parsed_frame frame;
-                if (!try_pop_frame(input.buffer, frame))
-                    break;
-
-                // RFC 9114 §6.2.1 — "If the first frame of the control stream is any other frame type, this MUST be treated as a connection error of type
-                // H3_MISSING_SETTINGS."
-                if (!input.settings_seen) {
-                    if (frame.type != settings_frame_type)
-                        throw make_frame_error(ctx, conn, NGHTTP3_H3_MISSING_SETTINGS, "control stream is missing initial SETTINGS frame");
-                    input.settings_seen = true;
-                    // RFC 9114 §7.2.4 — "If an endpoint receives a second SETTINGS frame on the control stream, the endpoint MUST respond with a connection
-                    // error of type H3_FRAME_UNEXPECTED."
-                } else if (frame.type == settings_frame_type) {
-                    throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_UNEXPECTED, "duplicate SETTINGS frame on control stream");
-                }
-
-                switch (frame.type) {
-                case settings_frame_type:
-                    append_bytes(forward, frame.raw);
-                    break;
-                case goaway_frame_type: {
-                    auto id = decode_exact_varint(ctx, conn, span_bytes(frame.payload), "GOAWAY payload");
-                    // RFC 9114 §5.2 — "Receiving a GOAWAY containing a larger identifier than previously received MUST be treated as a connection error of type
-                    // H3_ID_ERROR."
-                    if (ctx.core.goaway_id && id > static_cast<std::uint64_t>(*ctx.core.goaway_id))
-                        throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "GOAWAY identifier increased");
-                    append_bytes(forward, frame.raw);
-                    break;
-                }
-                case max_push_id_frame_type: {
-                    // RFC 9114 §7.2.7 — "A server MUST NOT send a MAX_PUSH_ID frame. A client MUST treat the receipt of a MAX_PUSH_ID frame as a connection
-                    // error of type H3_FRAME_UNEXPECTED."
-                    if (ctx.is_client)
-                        throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_UNEXPECTED, "server sent MAX_PUSH_ID on control stream");
-                    auto id = decode_exact_varint(ctx, conn, span_bytes(frame.payload), "MAX_PUSH_ID payload");
-                    // RFC 9114 §7.2.7 — "A MAX_PUSH_ID frame cannot reduce the maximum push ID; receipt of a MAX_PUSH_ID frame that contains a smaller value
-                    // than previously received MUST be treated as a connection error of type H3_ID_ERROR."
-                    if (ctx.peer_max_push_id && id < *ctx.peer_max_push_id)
-                        throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "peer reduced MAX_PUSH_ID");
-                    ctx.peer_max_push_id = id;
-                    // This frame is consumed by the library (not forwarded to
-                    // nghttp3), so its bytes count as consumed for flow-control
-                    // credit purposes.
-                    consumed += frame.raw.size();
-                    break;
-                }
-                case cancel_push_frame_type: {
-                    static_cast<void>(decode_exact_varint(ctx, conn, span_bytes(frame.payload), "CANCEL_PUSH payload"));
-                    if (!ctx.is_client) {
-                        // RFC 9114 §7.2.3 — "If a server receives a CANCEL_PUSH
-                        // frame for a push ID that has not yet been mentioned by a
-                        // PUSH_PROMISE frame, this MUST be treated as a connection
-                        // error of type H3_ID_ERROR." httpant never sends
-                        // PUSH_PROMISE, so every push ID is unmentioned here.
-                        throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "CANCEL_PUSH for unknown push ID");
-                    }
-                    // RFC 9114 §7.2.3 — "If the client receives a CANCEL_PUSH
-                    // frame, that frame might identify a push ID that has not yet
-                    // been mentioned by a PUSH_PROMISE frame due to reordering."
-                    // The client therefore tolerates the cancellation: httpant
-                    // never advertises MAX_PUSH_ID and never promises pushes, so
-                    // there is no push state to update. The frame is consumed
-                    // (its bytes count as consumed for flow-control credit below).
-                    consumed += frame.raw.size();
-                    break;
-                }
-                default:
-                    append_bytes(forward, frame.raw);
-                    break;
-                }
-            }
-
-            if (input.closed) {
-                // RFC 9114 §7.1 — "When a stream terminates cleanly, if the last frame on the stream was truncated, this MUST be treated as a connection error
-                // of type H3_FRAME_ERROR."
-                if (!input.buffer.empty())
-                    throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_ERROR, "truncated control stream frame");
-                if (!forward.empty())
-                    consumed += forward_stream_input(ctx, conn, stream_id, span_bytes(forward), false);
-                // RFC 9114 §6.2.1 — "If either control stream is closed at any point, this MUST be treated as a connection error of type
-                // H3_CLOSED_CRITICAL_STREAM." The closure is reported before forwarding fin so the accurate typed H3 error is recorded instead of a generic
-                // backend failure.
-                throw make_frame_error(ctx, conn, NGHTTP3_H3_CLOSED_CRITICAL_STREAM, "control stream was closed");
-            }
-
-            if (!forward.empty())
-                consumed += forward_stream_input(ctx, conn, stream_id, span_bytes(forward), false);
-            return consumed;
-        }
-
-        template <template <class> class Queue>
-        inline auto process_request_stream(conn_context<Queue>& ctx, nghttp3_conn* conn, std::int64_t stream_id, stream_input_state& input) -> std::size_t {
-            std::vector<std::byte> forward;
-            std::size_t consumed = 0;
-            while (true) {
-                parsed_frame frame;
-                if (!try_pop_frame(input.buffer, frame))
-                    break;
-
-                if (!ctx.is_client) {
-                    // RFC 9114 §7.2.5 — "A client MUST NOT send a PUSH_PROMISE frame. A server MUST treat the receipt of a PUSH_PROMISE frame as a connection
-                    // error of type H3_FRAME_UNEXPECTED."
-                    if (frame.type == push_promise_frame_type)
-                        throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_UNEXPECTED, "client sent PUSH_PROMISE on request stream");
-                    append_bytes(forward, frame.raw);
+            while (!bytes.empty()) {
+                if (input.remaining) {
+                    auto count = std::min<std::uint64_t>(input.remaining, bytes.size());
+                    consumed += forward_stream_input(ctx, conn, id, bytes.first(count), false);
+                    bytes = bytes.subspan(count);
+                    input.remaining -= count;
                     continue;
                 }
-
-                if (frame.type == push_promise_frame_type) {
-                    std::size_t push_id_len = 0;
-                    std::uint64_t push_id = 0;
-                    if (!try_decode_varint(span_bytes(frame.payload), push_id_len, push_id))
-                        throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_ERROR, "malformed PUSH_PROMISE payload");
-                    static_cast<void>(push_id_len);
-                    static_cast<void>(push_id);
-                    // RFC 9114 §7.2.5 — this endpoint never advertises MAX_PUSH_ID;
-                    // therefore every promised push exceeds the permitted push ID.
-                    throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "received PUSH_PROMISE without MAX_PUSH_ID");
+                std::uint64_t type{}, length{};
+                std::size_t t{}, l{};
+                if (!try_decode_varint(bytes, t, type) || !try_decode_varint(bytes.subspan(t), l, length))
+                    break;
+                auto header = t + l;
+                if (control) {
+                    if (!input.settings_seen && type != settings_frame_type)
+                        throw make_frame_error(ctx, conn, NGHTTP3_H3_MISSING_SETTINGS, "missing initial SETTINGS");
+                    if (type == settings_frame_type && std::exchange(input.settings_seen, true))
+                        throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_UNEXPECTED, "duplicate SETTINGS");
+                    if (type == max_push_id_frame_type || type == cancel_push_frame_type || type == goaway_frame_type) {
+                        if (length > 8)
+                            throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_ERROR, "invalid control frame length");
+                        if (bytes.size() - header < length)
+                            break;
+                        auto value = decode_exact_varint(ctx, conn, bytes.subspan(header, length), "control frame");
+                        if (type == goaway_frame_type) {
+                            if (ctx.core.goaway_id && value > static_cast<std::uint64_t>(*ctx.core.goaway_id))
+                                throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "GOAWAY identifier increased");
+                        } else {
+                            if (type == max_push_id_frame_type) {
+                                if (ctx.is_client)
+                                    throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_UNEXPECTED, "server sent MAX_PUSH_ID");
+                                if (ctx.peer_max_push_id && value < *ctx.peer_max_push_id)
+                                    throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "MAX_PUSH_ID decreased");
+                                ctx.peer_max_push_id = value;
+                            } else if (!ctx.is_client) {
+                                throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "CANCEL_PUSH for unknown push");
+                            }
+                            consumed += header + length;
+                            bytes = bytes.subspan(header + length);
+                            continue;
+                        }
+                    }
+                } else if (type == push_promise_frame_type) {
+                    if (!ctx.is_client)
+                        throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_UNEXPECTED, "client sent PUSH_PROMISE");
+                    std::size_t used{};
+                    std::uint64_t push{};
+                    if (!try_decode_varint(bytes.subspan(header), used, push) || used > length) {
+                        if (bytes.size() - header < length && !used)
+                            break;
+                        throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_ERROR, "invalid PUSH_PROMISE");
+                    }
+                    throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "PUSH_PROMISE without MAX_PUSH_ID");
                 }
-
-                append_bytes(forward, frame.raw);
+                input.remaining = length;
+                consumed += forward_stream_input(ctx, conn, id, bytes.first(header), false);
+                bytes = bytes.subspan(header);
             }
-
-            if (input.closed && !input.buffer.empty()) {
-                // RFC 9114 §7.1 — "When a stream terminates cleanly, if the last frame
-                // on the stream was truncated, this MUST be treated as a connection
-                // error of type H3_FRAME_ERROR." A partial frame left buffered at FIN
-                // is a last frame truncated by the clean stream termination; the rule
-                // is generic over streams, so a request/response stream closes the
-                // connection too — unlike a frame-boundary termination, which keeps
-                // the §4.1 H3_REQUEST_INCOMPLETE / §4.1.2 H3_MESSAGE_ERROR stream
-                // errors (see make_incomplete_message_error). The control/QPACK
-                // streams apply the same §7.1 rule above.
-                throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_ERROR, ctx.is_client ? "truncated response frame" : "truncated request frame");
+            input.buffer.erase(input.buffer.begin(), input.buffer.end() - bytes.size());
+            if (input.closed) {
+                if (!input.buffer.empty() || input.remaining)
+                    throw make_frame_error(ctx, conn, NGHTTP3_H3_FRAME_ERROR, "truncated frame");
+                if (control)
+                    throw make_frame_error(ctx, conn, NGHTTP3_H3_CLOSED_CRITICAL_STREAM, "control stream closed");
+                consumed += forward_stream_input(ctx, conn, id, {}, true);
             }
-
-            if (!forward.empty() || input.closed)
-                consumed += forward_stream_input(ctx, conn, stream_id, span_bytes(forward), input.closed);
             return consumed;
         }
 
-        // Consumes |data| on |stream_id| and returns the number of bytes the library
-        // has consumed, i.e. the amount the caller may grant as QUIC flow-control
-        // credit for this stream. This is the sum of:
-        //   - bytes nghttp3_conn_read_stream reported as consumed for frames forwarded
-        //     to the nghttp3 conn (its return value excludes DATA-frame payload, which
-        //     reaches the application through the recv_data callback), plus
-        //   - bytes of control frames the library parsed itself.
-        // The caller must NOT grant credit for the raw input size, or the peer's flow
-        // control would be inflated (RFC 9114 §6.1 / [QUIC-TRANSPORT] §4.1).
-        // |unidirectional| is the direction declared by the stream handle's access()
-        // (accepted_stream_is_unidirectional), not a guess from the numeric stream ID.
         template <template <class> class Queue>
         inline auto process_input(conn_context<Queue>& ctx, nghttp3_conn* conn, std::int64_t stream_id, bool unidirectional, std::span<const std::byte> data,
                                   bool fin) -> std::size_t {
@@ -395,10 +268,8 @@ export namespace http::v3 {
 
             switch (input.kind) {
             case stream_kind::request:
-                consumed += process_request_stream(ctx, conn, stream_id, input);
-                break;
             case stream_kind::control:
-                consumed += process_control_stream(ctx, conn, stream_id, input);
+                consumed += process_frames(ctx, conn, stream_id, input);
                 break;
             case stream_kind::qpack: {
                 // RFC 9114 §4.2.1 — the peer's QPACK encoder/decoder stream holds
@@ -443,18 +314,18 @@ export namespace http::v3 {
             cbs.acked_stream_data = [](nghttp3_conn*, std::int64_t stream_id, std::uint64_t datalen, void* ud, void*) -> int {
                 auto& ctx = *static_cast<conn_context<Queue>*>(ud);
                 return http::detail::callback_boundary(ctx, NGHTTP3_ERR_CALLBACK_FAILURE, [&] {
-                    auto it = ctx.core.outbound_bodies.find(stream_id);
-                    if (it == ctx.core.outbound_bodies.end())
-                        return;
-                    auto& state = *it->second;
-                    if (datalen > state.data.size() - state.acknowledged)
-                        throw usage_error("transport: acknowledgement exceeds retained body data");
-                    state.acknowledged += static_cast<std::size_t>(datalen);
-                    if (state.acknowledged == state.data.size()) {
-                        state.data.clear();
-                        state.acknowledged = 0;
-                        state.offered = false;
-                        state.resume_ack_waiter();
+                    auto& input = ctx.inputs.at(stream_id);
+                    while (datalen) {
+                        if (input.retained.empty())
+                            throw usage_error("http/3: excess body acknowledgement");
+                        auto size = input.retained.front().size();
+                        auto count = std::min<std::uint64_t>(datalen, size - input.acknowledged);
+                        datalen -= count;
+                        input.acknowledged += count;
+                        if (input.acknowledged == size) {
+                            input.retained.pop_front();
+                            input.acknowledged = 0;
+                        }
                     }
                 });
             };
@@ -506,6 +377,7 @@ export namespace http::v3 {
                     if (entry_size > maximum || it->second->field_section_size > maximum - entry_size) {
                         record_stream_error(ctx, conn, stream_id, NGHTTP3_H3_EXCESSIVE_LOAD);
                         throw protocol_error{error_info{
+                                                 .scope = error_scope::stream,
                                                  .condition = error_condition::resource_limit,
                                                  .exchange_identity = static_cast<std::uint64_t>(stream_id),
                                                  .library_code = std::nullopt,
@@ -673,6 +545,7 @@ export namespace http::v3 {
                     // it as the typed stream action, matching the client-side
                     // aborted-request path. The connection keeps running.
                     throw protocol_error{error_info{
+                                             .scope = error_scope::stream,
                                              .condition = error_condition::stream_reset,
                                              .exchange_identity = static_cast<std::uint64_t>(stream_->core.id),
                                              .library_code = std::nullopt,
@@ -707,7 +580,18 @@ export namespace http::v3 {
             if (!stream_)
                 return;
             if (!stream_->core.complete && !stream_->core.aborted && transport_) {
-                transport_->shutdown(stream_side::receiving, application_error{NGHTTP3_H3_REQUEST_CANCELLED});
+                stream_->core.aborted = true;
+                if (auto input = context_->inputs.find(stream_->core.id); input != context_->inputs.end()) {
+                    input->second.discarded = true;
+                    input->second.closed = true;
+                }
+                stream_->core.resume_capacity_waiter();
+                try {
+                    transport_->shutdown(stream_side::receiving, application_error{NGHTTP3_H3_REQUEST_CANCELLED});
+                } catch (...) {
+                    if (context_)
+                        detail::fail_connection(*context_, std::current_exception());
+                }
             }
             if (context_)
                 context_->core.streams.erase(stream_->core.id);

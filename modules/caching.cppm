@@ -13,43 +13,17 @@ namespace http::detail {
         return value;
     }
 
-    [[nodiscard]] inline auto normalize_field_value(std::string_view value) -> std::string {
-        std::string out;
-        bool first = true;
-        while (!value.empty()) {
-            while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
-                value.remove_prefix(1);
-            auto end = value.find(',');
-            auto item = trim_cache_ows(end == std::string_view::npos ? value : value.substr(0, end));
-            value = end == std::string_view::npos ? std::string_view{} : value.substr(end + 1);
-            if (item.empty())
-                continue;
-            if (!first)
-                out += ", ";
-            out.append(item);
-            first = false;
-        }
-        return out;
-    }
-
-    // RFC 9111 §4.1 — "The header fields from two requests are defined to match if
-    // and only if those in the first request can be transformed to those in the
-    // second request by applying any of the following: ... combining multiple
-    // header field lines with the same field name (see Section 5.2 of [HTTP])" —
-    // returns nullopt when the field is absent entirely, so that absence can be
-    // told apart from a present-but-empty value.
     [[nodiscard]] inline auto normalized_selecting_field(const headers& fields, std::string_view name) -> std::optional<std::string> {
         auto lines = find_all_headers(fields, name);
         if (lines.empty())
             return std::nullopt;
         std::string combined;
+        bool list = iequal(name, "accept") || iequal(name, "accept-language") || iequal(name, "accept-encoding") || iequal(name, "accept-charset");
+        bool first = true;
         for (auto line : lines) {
-            auto normalized = normalize_field_value(line);
-            if (normalized.empty())
-                continue;
-            if (!combined.empty())
-                combined += ", ";
-            combined += normalized;
+            if (!std::exchange(first, false))
+                combined += list ? ", " : "\n";
+            combined += trim_cache_ows(line);
         }
         return combined;
     }
@@ -100,14 +74,14 @@ namespace http::detail {
     }
 
     [[nodiscard]] inline auto make_time_point(int year, std::chrono::month month, unsigned day, std::chrono::seconds time_of_day)
-        -> std::optional<std::chrono::system_clock::time_point> {
+        -> std::optional<std::chrono::sys_seconds> {
         std::chrono::year_month_day date{std::chrono::year{year}, month, std::chrono::day{day}};
         if (!date.ok())
             return std::nullopt;
         return std::chrono::sys_days{date} + time_of_day;
     }
 
-    [[nodiscard]] inline auto parse_imf_fixdate(std::string_view value) -> std::optional<std::chrono::system_clock::time_point> {
+    [[nodiscard]] inline auto parse_imf_fixdate(std::string_view value) -> std::optional<std::chrono::sys_seconds> {
         if (value.size() != 29 || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[25] != ' ' ||
             !iequal(value.substr(26), "GMT"))
             return std::nullopt;
@@ -121,7 +95,7 @@ namespace http::detail {
     }
 
     [[nodiscard]] inline auto parse_rfc850_date(std::string_view value, std::chrono::system_clock::time_point reference_time)
-        -> std::optional<std::chrono::system_clock::time_point> {
+        -> std::optional<std::chrono::sys_seconds> {
         auto comma = value.find(',');
         if (comma == std::string_view::npos)
             return std::nullopt;
@@ -146,7 +120,7 @@ namespace http::detail {
         return make_time_point(year, *month, *day, *time);
     }
 
-    [[nodiscard]] inline auto parse_asctime_date(std::string_view value) -> std::optional<std::chrono::system_clock::time_point> {
+    [[nodiscard]] inline auto parse_asctime_date(std::string_view value) -> std::optional<std::chrono::sys_seconds> {
         if (value.size() != 24 || value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[19] != ' ')
             return std::nullopt;
         auto month = parse_month_name(value.substr(4, 3));
@@ -166,7 +140,7 @@ namespace http::detail {
     }
 
     [[nodiscard]] inline auto parse_http_date(std::string_view value, std::chrono::system_clock::time_point reference_time)
-        -> std::optional<std::chrono::system_clock::time_point> {
+        -> std::optional<std::chrono::sys_seconds> {
         value = trim_cache_ows(value);
         if (auto parsed = parse_imf_fixdate(value))
             return parsed;
@@ -175,11 +149,11 @@ namespace http::detail {
         return parse_asctime_date(value);
     }
 
-    [[nodiscard]] inline auto date_value(const headers& fields, std::chrono::system_clock::time_point received) -> std::chrono::system_clock::time_point {
+    [[nodiscard]] inline auto date_value(const headers& fields, std::chrono::system_clock::time_point received) -> std::chrono::sys_seconds {
         if (auto date = find_header(fields, "date"))
             if (auto parsed = parse_http_date(*date, received))
                 return *parsed;
-        return received;
+        return std::chrono::floor<std::chrono::seconds>(received);
     }
 
     [[nodiscard]] inline auto parse_delta(std::string_view value) -> std::optional<std::chrono::seconds> {
@@ -352,7 +326,7 @@ namespace http::detail {
 
 export namespace http {
 
-    enum class cache_kind : std::uint8_t { private_, shared };
+    enum class cache_kind : std::uint8_t { private_, shared }; // NOLINT(readability-identifier-naming): `private` is a keyword
 
     // RFC 9111 §2 — 'The "cache key" is the information a cache uses to choose a
     // response and is composed from, at a minimum, the request method and target
@@ -499,6 +473,7 @@ export namespace http {
         http::response stored;
         std::chrono::system_clock::time_point request_time;
         std::chrono::system_clock::time_point response_time;
+        cache_kind kind{cache_kind::private_};
     };
 
     enum class storage_rejection : std::uint8_t {
@@ -529,7 +504,7 @@ export namespace http {
         if (auto age = find_header(entry.stored.fields, "age"))
             if (auto parsed = detail::parse_delta(*age))
                 age_value = *parsed;
-        auto apparent_age = std::max(seconds{0}, duration_cast<seconds>(entry.response_time - detail::date_value(entry.stored.fields, entry.response_time)));
+        auto apparent_age = std::max(seconds{0}, duration_cast<seconds>(floor<seconds>(entry.response_time) - detail::date_value(entry.stored.fields, entry.response_time)));
         auto response_delay = std::max(seconds{0}, duration_cast<seconds>(entry.response_time - entry.request_time));
         auto corrected_initial_age = std::max(apparent_age, age_value + response_delay);
         auto resident_time = std::max(seconds{0}, duration_cast<seconds>(now - entry.response_time));
@@ -677,6 +652,7 @@ export namespace http {
             .stored = response,
             .request_time = request_time,
             .response_time = response_time,
+            .kind = kind,
         };
     }
 
@@ -743,6 +719,8 @@ export namespace http {
         if (request_control.no_cache)
             return forward();
         auto response_control = parse_response_cache_control(entry.stored.fields);
+        if ((response_control.no_store && !response_control.must_understand) || (kind == cache_kind::shared && response_control.private_))
+            return miss();
         if (response_control.no_cache)
             return forward();
 
@@ -793,18 +771,19 @@ export namespace http {
         // unchanged entry.
         if (!detail::not_modified_validators_match(entry.stored, not_modified))
             return std::nullopt;
+        headers replacements;
         for (const auto& field : not_modified.fields) {
-            // RFC 9111 §3.2 — fields excluded from a 304 metadata update do not
-            // replace representation framing or range metadata of the stored response.
             if (iequal(field.name, "content-length") || iequal(field.name, "content-range") || iequal(field.name, "transfer-encoding") ||
                 iequal(field.name, "trailer"))
                 continue;
-            std::erase_if(entry.stored.fields, [&](const header& stored) { return iequal(stored.name, field.name); });
-            entry.stored.fields.push_back(field);
+            replacements.push_back(field);
         }
-        entry.request_time = validation_request_time;
-        entry.response_time = validation_response_time;
-        return entry;
+        std::erase_if(entry.stored.fields, [&](const header& field) { return find_header(replacements, field.name).has_value(); });
+        entry.stored.fields.append_range(std::move(replacements) | std::views::as_rvalue);
+        auto updated = plan_storage(entry.kind, entry.selecting_request, entry.stored, validation_request_time, validation_response_time);
+        if (!updated)
+            return std::nullopt;
+        return std::move(*updated);
     }
 
 } // namespace http

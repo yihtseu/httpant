@@ -289,7 +289,8 @@ export namespace http::tls {
         // Sends close_notify without waiting for the peer's; the transport
         // closes with the last copy of the stream. A peer that has already
         // closed its socket cannot receive it, and that loses nothing.
-        auto close(std::stop_token stop = {}) -> http::task<void> {
+        auto close() -> http::task<void> { co_await close(co_await http::current_stop_token()); }
+        auto close(std::stop_token stop) -> http::task<void> {
             auto s = state_;
             co_await s->writer.run(shutdown(stop), stop);
         }
@@ -304,6 +305,7 @@ export namespace http::tls {
                 throw std::runtime_error(std::format("TLS close failed: wolfSSL error {}", wolfSSL_get_error(native_handle(), result)));
             try {
                 co_await s->flush(stop);
+            // NOLINTNEXTLINE(bugprone-empty-catch): close is best-effort once the shutdown alert is sent
             } catch (const std::system_error&) {
             }
         }

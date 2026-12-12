@@ -3,12 +3,46 @@ import std;
 import :native;
 
 export namespace native_io::detail {
+    template <template <class> class Queue> class file_work {
+        std::mutex mutex_;
+        std::condition_variable ready_;
+        Queue<request*> queue_;
+        bool closed_ = false;
+
+    public:
+        bool push(request* r) {
+            {
+                std::lock_guard lock(mutex_);
+                if (!queue_.push(r)) return false;
+            }
+            ready_.notify_one();
+            return true;
+        }
+
+        request* take() {
+            request* r = nullptr;
+            std::unique_lock lock(mutex_);
+            ready_.wait(lock, [&] { return queue_.try_pop(r) || closed_; });
+            return r;
+        }
+
+        void close() {
+            {
+                std::lock_guard lock(mutex_);
+                closed_ = true;
+            }
+            ready_.notify_all();
+        }
+    };
+
     template <template <class> class Queue>
         requires http::queues::queue<Queue<request*>, request*>
     struct queue {
         std::mutex mutex;
         Queue<request*> pending;
         std::atomic<std::size_t> pending_count{0};
+        request* posts = nullptr;
+        request** tail = &posts;
         request* active = nullptr;
         request* registered = nullptr;
         std::atomic<bool> stopped{false};
@@ -31,6 +65,13 @@ export namespace native_io::detail {
             } catch (const std::bad_alloc&) {
                 error = std::make_error_code(std::errc::not_enough_memory);
             }
+            if (r.required_post && r.kind == operation::post) {
+                std::lock_guard lock{mutex};
+                r.next = nullptr;
+                *tail = &r;
+                tail = &r.next;
+                return {};
+            }
             pending_count.fetch_sub(1, std::memory_order_release);
             unregister(r);
             return error;
@@ -47,6 +88,19 @@ export namespace native_io::detail {
             request* result = nullptr;
             auto** end = &result;
             request* item;
+            {
+                std::lock_guard lock{mutex};
+                while (posts && limit > 1) {
+                    item = posts;
+                    posts = item->next;
+                    pending_count.fetch_sub(1, std::memory_order_acquire);
+                    *end = item;
+                    end = &item->next;
+                    --limit;
+                }
+                if (!posts)
+                    tail = &posts;
+            }
             while (limit-- && pending.try_pop(item)) {
                 pending_count.fetch_sub(1, std::memory_order_acquire);
                 *end = item;

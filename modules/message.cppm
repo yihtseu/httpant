@@ -77,7 +77,9 @@ export namespace http {
 
         friend constexpr auto operator==(const method&, const method&) noexcept -> bool = default;
 
+        // NOLINTBEGIN(readability-identifier-naming): RFC 9110 method names
         static const method GET, HEAD, POST, PUT, DELETE_, CONNECT, OPTIONS, TRACE, PATCH;
+        // NOLINTEND(readability-identifier-naming)
 
     private:
         constexpr explicit method(std::string_view token) noexcept {
@@ -286,8 +288,6 @@ export namespace http {
     static_assert(is_informational(status{103}) && !is_informational(status{}));
     static_assert(is_successful(status{204}) && !is_successful(status{304}));
 
-    // Whether a response with this status may carry a body: 1xx, 204, 205, and 304 all
-    // terminate at the end of the header section.
     // RFC 9110 §15.2 — "A 1xx response is terminated by the end of the header section; it cannot contain content or trailers."
     // RFC 9110 §15.3.5 — "A 204 response is terminated by the end of the header section; it cannot contain content or trailers."
     // RFC 9110 §15.3.6 — "Since the 205 status code implies that no additional content will be provided, a server MUST NOT generate content in a 205 response."
@@ -587,6 +587,13 @@ export namespace http {
             return std::ranges::all_of(target.substr(colon + 1), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; });
         }
 
+        [[nodiscard]] inline auto is_scheme(std::string_view scheme) -> bool {
+            auto alpha = [](char value) { return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z'); };
+            return !scheme.empty() && alpha(scheme.front()) && std::ranges::all_of(scheme.substr(1), [&](char value) {
+                return alpha(value) || (value >= '0' && value <= '9') || value == '+' || value == '-' || value == '.';
+            });
+        }
+
         [[nodiscard]] inline auto parse_target(std::string_view target, method m) -> parsed_target {
             target = strip_fragment(target);
 
@@ -605,11 +612,7 @@ export namespace http {
 
             // RFC 9112 §3.2.2 — "absolute-form = absolute-URI".
             if (auto sep = target.find("://"); sep != std::string_view::npos) {
-                auto alpha = [](char value) { return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z'); };
-                auto scheme = target.substr(0, sep);
-                if (scheme.empty() || !alpha(scheme.front()) || !std::ranges::all_of(scheme.substr(1), [&](char value) {
-                        return alpha(value) || (value >= '0' && value <= '9') || value == '+' || value == '-' || value == '.';
-                    }))
+                if (!is_scheme(target.substr(0, sep)))
                     return {};
                 auto authority_start = sep + 3;
                 auto path_start = target.find_first_of("/?", authority_start);
@@ -754,7 +757,32 @@ export namespace http {
 
     namespace detail {
 
+        inline auto prepare_fields(headers& fields, bool request) -> bool {
+            bool length = false;
+            for (auto& field : fields) {
+                auto& name = field.name;
+                auto& value = field.value;
+                if (!is_token(name) || std::ranges::any_of(value, [](unsigned char c) { return (c < 32 && c != '\t') || c == 127; }))
+                    return false;
+                std::ranges::transform(name, name.begin(), ascii_lower);
+                if (name == "connection" || name == "proxy-connection" || name == "keep-alive" || name == "transfer-encoding" || name == "upgrade")
+                    return false;
+                if (!value.empty() && (value.front() == ' ' || value.front() == '\t' || value.back() == ' ' || value.back() == '\t'))
+                    return false;
+                if (name == "te" && (!request || !iequal(value, "trailers")))
+                    return false;
+                if (name == "content-length") {
+                    std::uint64_t size;
+                    auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), size);
+                    if (std::exchange(length, true) || error != std::errc{} || end != value.data() + value.size())
+                        return false;
+                }
+            }
+            return true;
+        }
+
         enum class request_field_error : std::uint8_t {
+            invalid_field,
             missing_authority,
             missing_path,
             missing_scheme,
@@ -766,6 +794,8 @@ export namespace http {
         template <typename MakeField>
         [[nodiscard]] inline auto make_request_field_block(request& req, MakeField make_field)
             -> std::expected<std::vector<std::invoke_result_t<MakeField&, std::string_view, std::string_view>>, request_field_error> {
+            if (!prepare_fields(req.fields, true))
+                return std::unexpected{request_field_error::invalid_field};
             // Materialize an empty absolute path in the owned request, so descriptor
             // views never refer to a temporary concatenation of "/" and the query.
             if (!req.target.starts_with('/')) {
@@ -805,6 +835,12 @@ export namespace http {
                     return std::unexpected{request_field_error::missing_scheme};
             }
 
+            if (!is_host_value(*authority))
+                return std::unexpected{request_field_error::invalid_field};
+            auto invalid_path = path && std::ranges::any_of(*path, [](unsigned char c) { return c <= 32 || c == 127; });
+            if (req.method != method::CONNECT && (!is_scheme(*scheme) || invalid_path))
+                return std::unexpected{request_field_error::invalid_field};
+
             std::vector<std::invoke_result_t<MakeField&, std::string_view, std::string_view>> block;
             block.reserve(req.fields.size() + (req.method == method::CONNECT ? 2 : 4));
             block.push_back(make_field(":method", req.method.token()));
@@ -824,6 +860,8 @@ export namespace http {
 
         [[nodiscard]] inline auto request_field_error_name(request_field_error error) -> std::string_view {
             switch (error) {
+            case request_field_error::invalid_field:
+                return "invalid request field";
             case request_field_error::missing_authority:
                 return "missing authority pseudo-header";
             case request_field_error::missing_path:

@@ -11,10 +11,6 @@ export namespace http::v1 {
 
     namespace detail {
 
-        // llhttp accepts only the methods in its own table, whose names are all valid
-        // tokens well within method::capacity.
-        inline auto from_llhttp_method(llhttp_method_t m) -> http::method { return *http::method::parse(llhttp_method_name(m)); }
-
         template <llhttp_type_t Type> inline auto make_settings() -> llhttp_settings_t {
             llhttp_settings_t s;
             llhttp_settings_init(&s);
@@ -90,7 +86,6 @@ export namespace http::v1 {
                     st->status_code = *status;
                 else
                     st->status_overflow = true;
-                st->req_method = from_llhttp_method(static_cast<llhttp_method_t>(p->method));
                 st->keep_alive = llhttp_should_keep_alive(p) != 0;
                 st->upgraded = llhttp_get_upgrade(p) != 0;
                 st->content_length = (p->content_length == std::numeric_limits<unsigned long long>::max()) ? 0 : p->content_length;
@@ -222,6 +217,8 @@ export namespace http::v1 {
             // connection-scoped persistence flags and pending bytes.
             void begin_message() {
                 state_ = {};
+                method_size_ = head_size_ = 0;
+                method_done_ = false;
                 // A typical header section fits; one allocation instead of one per
                 // doubling (1, 2, 4, 8, 16 fields).
                 state_.fields.reserve(16);
@@ -230,9 +227,7 @@ export namespace http::v1 {
 
             // Read until the current message's header section has been parsed. The
             // parser pauses at the headers/body boundary, leaving the body (or the next
-            // message) to be streamed by read_body. All bytes are fed to llhttp
-            // verbatim; framing validation (including Content-Length comma-lists, RFC
-            // 9112 §6.3 item 5) is llhttp's strict check, not a hand-rolled pre-pass.
+            // message) to be streamed by read_body.
             template <byte_stream S> auto read_headers(S& transport) -> http::detail::operation<void> {
                 auto& stop = co_await current_stop_token();
                 while (!state_.headers_done) {
@@ -247,7 +242,9 @@ export namespace http::v1 {
                     if (n == 0) {
                         // RFC 9112 §6.3 — "If the sender closes the connection ... the
                         // recipient MUST consider the message to be incomplete."
+                        connection_closed_ = true;
                         throw protocol_error{error_info{
+                                                 .scope = error_scope::connection,
                                                  .condition = error_condition::peer_closed,
                                                  .exchange_identity = std::nullopt,
                                                  .library_code = std::nullopt,
@@ -393,7 +390,34 @@ export namespace http::v1 {
             }
 
             void feed(std::span<const std::byte> bytes) {
+                auto reading_head = !state_.headers_done;
+                if (reading_head)
+                    head_size_ += bytes.size();
+                if constexpr (Type == HTTP_REQUEST) {
+                    if (!method_done_) {
+                        while (!bytes.empty() && bytes.front() != std::byte{' '}) {
+                            auto c = std::to_integer<unsigned char>(bytes.front());
+                            if (method_size_ == method_.size() || !http::detail::is_tchar(c))
+                                throw protocol_violation("http/1.1: invalid method");
+                            method_[method_size_++] = static_cast<char>(c);
+                            bytes = bytes.subspan(1);
+                        }
+                        if (bytes.empty())
+                            return;
+                        auto token = std::string_view{method_.data(), method_size_};
+                        auto parsed = method::parse(token);
+                        if (!parsed)
+                            throw protocol_violation("http/1.1: missing method");
+                        state_.req_method = *parsed;
+                        method_done_ = true;
+                        if (!std::ranges::contains(llhttp_methods, token))
+                            token = "GET";
+                        consume(parser_, state_, pending_, std::as_bytes(std::span{token}));
+                    }
+                }
                 consume(parser_, state_, pending_, bytes);
+                if (reading_head && head_size_ - pending_.size() > 65536)
+                    throw protocol_violation("http/1.1: header section too large");
                 if (state_.complete) {
                     if (!state_.keep_alive)
                         connection_closed_ = true;
@@ -446,6 +470,7 @@ export namespace http::v1 {
                 if (err == HPE_INVALID_EOF_STATE || !state_.complete) {
                     connection_closed_ = true;
                     throw protocol_error{error_info{
+                                             .scope = error_scope::connection,
                                              .condition = error_condition::peer_closed,
                                              .exchange_identity = std::nullopt,
                                              .library_code = std::nullopt,
@@ -462,6 +487,9 @@ export namespace http::v1 {
                     connection_upgraded_ = true;
             }
 
+            std::array<char, method::capacity> method_{};
+            std::size_t method_size_{}, head_size_{};
+            bool method_done_{false};
             llhttp_settings_t settings_{};
             llhttp_t parser_{};
             parser_state state_{};
@@ -494,10 +522,10 @@ export namespace http::v1 {
             // An exchange can be born consumed — a response to HEAD ends at the
             // header section (RFC 9110 §9.3.2) — in which case the parser must not
             // be touched: it still expects the Content-Length it saw on the wire.
-            if (state_->consumed)
+            if (buf.empty() || state_->consumed)
                 co_return 0;
             auto size = co_await parser_.read_body(transport_, buf, stop);
-            if (size == 0)
+            if (size == 0 && (parser_.complete() || parser_.upgraded()))
                 state_->consumed = true;
             co_return size;
         }

@@ -31,5 +31,11 @@ export using ::llhttp_should_keep_alive;
 export using ::llhttp_t;
 export using ::llhttp_type_t;
 
+export inline constexpr const char* llhttp_methods[] = {
+#define HTTPANT_METHOD(id, name, token) #token,
+    HTTP_METHOD_MAP(HTTPANT_METHOD)
+#undef HTTPANT_METHOD
+};
+
 export using ::F_TRAILING;
 export using ::F_CHUNKED;

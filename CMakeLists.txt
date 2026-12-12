@@ -1,4 +1,10 @@
 cmake_minimum_required(VERSION 4.5)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  if(NOT DEFINED HTTPANT_BUILD_TESTS OR HTTPANT_BUILD_TESTS OR HTTPANT_BUILD_EXAMPLES OR
+     (HTTPANT_ENABLE_IO AND (NOT DEFINED HTTPANT_IO_BACKEND OR HTTPANT_IO_BACKEND STREQUAL "asio")))
+    list(APPEND VCPKG_MANIFEST_FEATURES asio)
+  endif()
+endif()
 project(httpant VERSION 0.2.0 LANGUAGES CXX)
 
 ## Options
@@ -89,6 +95,10 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
 set(HTTPANT_DATA_DIR "${PROJECT_BINARY_DIR}" CACHE PATH "Existing directory for I/O test data")
 
 if(HTTPANT_BUILD_TESTS OR HTTPANT_BUILD_EXAMPLES)
+  if(NOT TARGET httpant-asio)
+    find_package(asio CONFIG REQUIRED)
+    httpant_add_asio()
+  endif()
   httpant_add_module(httpant-example-support example-support examples/asio_support.ixx)
   target_link_libraries(httpant-example-support PUBLIC httpant httpant-asio httpant-tls)
 endif()

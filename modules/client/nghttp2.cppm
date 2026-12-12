@@ -82,7 +82,7 @@ export namespace http::v2 {
 
             // Drive the request body through nghttp2's data provider: refill the
             // bridge, resume the stream, and flush until the body is exhausted.
-            co_await detail::stream_outbound_body(runtime_, session_.get(), ctx_, stream_id, sd, *binding.state, *binding.bridge, true);
+            co_await detail::stream_outbound_body(runtime_, session_.get(), ctx_, stream_id, sd, *binding.state, *binding.bridge);
 
             // Wait for the response header section before returning. The connection
             // error is re-checked after each wake: the driver latched the failure

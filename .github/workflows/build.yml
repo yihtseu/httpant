@@ -1,9 +1,5 @@
 name: build
 
-# The debug preset in two configurations, because they are two products:
-#
-#   protocol   the sans-I/O library and its test suite, on every platform
-#   io         the native engine (io_uring, kqueue, IORing)
 on:
   push:
     branches: [main]
@@ -24,19 +20,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        product: [protocol, io]
-        name: [linux-x64, macos-arm64, windows-x64]
         include:
-          - name: linux-x64
-            os: ubuntu-24.04
-          - name: macos-arm64
-            os: macos-15
-          - name: windows-x64
-            os: windows-2025
-          - product: protocol
-            io: OFF
-          - product: io
-            io: ON
+          - { name: linux-x64, os: ubuntu-24.04, product: protocol, io: "OFF", backend: asio }
+          - { name: linux-x64, os: ubuntu-24.04, product: asio, io: "ON", backend: asio }
+          - { name: linux-x64, os: ubuntu-24.04, product: epoll, io: "ON", backend: epoll }
+          - { name: linux-x64, os: ubuntu-24.04, product: uring, io: "ON", backend: uring }
+          - { name: macos-arm64, os: macos-15, product: protocol, io: "OFF", backend: asio }
+          - { name: macos-arm64, os: macos-15, product: asio, io: "ON", backend: asio }
+          - { name: macos-arm64, os: macos-15, product: kqueue, io: "ON", backend: kqueue }
+          - { name: windows-x64, os: windows-2025, product: protocol, io: "OFF", backend: asio }
+          - { name: windows-x64, os: windows-2025, product: asio, io: "ON", backend: asio }
+          - { name: windows-x64, os: windows-2025, product: iocp, io: "ON", backend: iocp }
+          - { name: windows-x64, os: windows-2025, product: ioring, io: "ON", backend: ioring }
     steps:
       - uses: actions/checkout@v7
 
@@ -46,7 +41,7 @@ jobs:
           preset: debug
 
       - name: Configure
-        run: cmake --preset debug -DHTTPANT_ENABLE_IO=${{ matrix.io }}
+        run: cmake --preset debug -DHTTPANT_ENABLE_IO=${{ matrix.io }} -DHTTPANT_IO_BACKEND=${{ matrix.backend }}
 
       - name: Cache installed vcpkg dependencies
         if: steps.toolchain.outputs.installed-hit != 'true'
@@ -70,3 +65,20 @@ jobs:
             build/debug/vcpkg-manifest-install.log
             build/debug/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
+
+  msquic:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/toolchain
+        with:
+          preset: msquic
+      - name: Configure
+        run: >-
+          cmake -S adapters/msquic -B build/msquic -G Ninja
+          -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/cmake/toolchain.cmake"
+          -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build/msquic
+      - name: Test
+        run: ctest --test-dir build/msquic --output-on-failure --no-tests=error

@@ -81,6 +81,7 @@ export using ::nghttp2_session_terminate_session;
 export using ::nghttp2_session_want_read;
 export using ::nghttp2_settings_entry;
 export using ::nghttp2_ssize;
+export using ::nghttp2_submit_headers;
 export using ::nghttp2_submit_goaway;
 export using ::nghttp2_submit_ping;
 export using ::nghttp2_submit_push_promise;

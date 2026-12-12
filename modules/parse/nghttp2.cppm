@@ -46,6 +46,8 @@ export namespace http::v2 {
                         }
 
                         if (auto push_it = ctx.pushed_streams.find(frame->hd.stream_id); push_it != ctx.pushed_streams.end()) {
+                            if (push_it->second->headers_done)
+                                return 0;
                             auto n = std::string(reinterpret_cast<const char*>(name), namelen);
                             auto v = std::string(reinterpret_cast<const char*>(value), valuelen);
                             if (push_it->second->response.append(n, v) == http::detail::field_disposition::deferred_status) {
@@ -76,6 +78,8 @@ export namespace http::v2 {
 
                         auto it = ctx.core.streams.find(frame->hd.stream_id);
                         if (it == ctx.core.streams.end())
+                            return 0;
+                        if (it->second->core.headers_done)
                             return 0;
                         mark_stream_changed(ctx, frame->hd.stream_id);
                         auto n = std::string(reinterpret_cast<const char*>(name), namelen);
@@ -150,6 +154,14 @@ export namespace http::v2 {
                         return 0;
                     }
                     if (frame->hd.type == NGHTTP2_HEADERS) {
+                        if (auto push = ctx.pushed_streams.find(frame->hd.stream_id); push != ctx.pushed_streams.end()) {
+                            if (is_informational(push->second->status_code)) {
+                                push->second->response = {};
+                                push->second->status_code = {};
+                            } else {
+                                push->second->headers_done = true;
+                            }
+                        }
                         auto it = ctx.core.streams.find(frame->hd.stream_id);
                         if (it != ctx.core.streams.end()) {
                             // A stream locally reset for a malformed :status
@@ -424,7 +436,7 @@ export namespace http::v2 {
                             // peer: locally_aborted still decides for those.
                             bool reset_before_completion = !it->second->core.complete && !it->second->locally_aborted;
                             it->second->core.aborted = it->second->core.aborted || reset_before_completion;
-                            if (reset_before_completion)
+                            if (reset_before_completion || (error_code != NGHTTP2_NO_ERROR && !it->second->locally_aborted))
                                 it->second->peer_reset_code = error_code;
                             // RFC 9113 §6.9 — connection-level credit for body bytes the
                             // application never consumed must return with the stream's

@@ -640,7 +640,7 @@ namespace httpant::testing {
                 stop.request_stop();
             expect(completed);
             if (completed)
-                response.result();
+                expect(throws<http::protocol_error>([&] { response.result(); }));
             expect(!body.empty());
             expect(s2c.buffer.size() == before);
             run_sync(http::coroutine::close(client));
@@ -881,13 +881,13 @@ namespace httpant::testing {
             auto non_authoritative = basic_get("/evil.css");
             non_authoritative.authority = "evil.com";
             auto evil_body = make_body("evil{}");
-            run_sync(server.push(received.token, std::move(non_authoritative),
+            expect(throws<http::protocol_error>([&] { run_sync(server.push(received.token, std::move(non_authoritative),
                                  http::response{
                                      .status = 200,
                                      .reason = {},
                                      .fields = {{"content-type", "text/css"}},
                                  },
-                                 evil_body));
+                                 evil_body)); }));
 
             auto html_body = make_body("<html/>");
             run_sync(http::coroutine::respond(server, std::move(received.token),
@@ -1031,11 +1031,30 @@ namespace httpant::testing {
         // behavior: one endpoint-owned driver is the only operation permitted to
         // call the connection transport's async_read.
         "http2_concurrent_requests_share_one_connection_reader"_test = [] {
+            struct partial_stream : async_mock_stream {
+                struct pause {
+                    std::coroutine_handle<>& handle;
+                    bool await_ready() const noexcept { return false; }
+                    void await_suspend(std::coroutine_handle<> h) noexcept { handle = h; }
+                    void await_resume() const noexcept {}
+                };
+                bool split{};
+                std::coroutine_handle<> pending{};
+                auto async_write(std::span<const std::byte> data, std::stop_token) -> http::task<std::size_t> {
+                    if (std::exchange(split, false)) {
+                        output.push(data.first(1));
+                        co_await pause{pending};
+                        co_return 1;
+                    }
+                    output.push(data);
+                    co_return data.size();
+                }
+            };
             async_pipe c2s{};
             async_pipe s2c{};
-            async_mock_stream client_transport{.input = s2c, .output = c2s};
+            partial_stream client_transport{{s2c, c2s}};
             async_mock_stream server_transport{.input = c2s, .output = s2c};
-            http::v2::client<async_mock_stream> client{client_transport};
+            http::v2::client<partial_stream> client{client_transport};
             http::v2::server<async_mock_stream> server{server_transport};
 
             auto serve = [&]() -> http::task<void> {
@@ -1051,8 +1070,15 @@ namespace httpant::testing {
 
             auto first = http::coroutine::request(client, basic_get("/first"));
             auto second = http::coroutine::request(client, basic_get("/second"));
+            client_transport.split = true;
             first.start();
+            auto written = c2s.buffer.size();
             second.start();
+            expect(c2s.buffer.size() == written);
+            if (client_transport.pending)
+                client_transport.pending.resume();
+            else
+                expect(false);
 
             auto first_response = run_sync(std::move(first));
             auto second_response = run_sync(std::move(second));
@@ -1599,6 +1625,8 @@ namespace httpant::testing {
 
             // A 204 response with a non-empty body attached: the body must be
             // suppressed, and the client must receive the 204 with no content.
+            run_sync(http::coroutine::inform(server, received.token, http::response{.status = 103}));
+            expect(!client_request.done());
             auto body_204 = make_body("must not be sent");
             run_sync(http::coroutine::respond(server, std::move(received.token), http::response{.status = 204, .reason = {}, .fields = {}}, body_204));
 
@@ -1716,6 +1744,7 @@ namespace httpant::testing {
                         .blocked_streams = 8,
                         .encoder_capacity = 4096,
                     },
+                // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): test size constant cannot overflow
                 .maximum_field_section_size = 16 * 1024,
             };
             http::v3::client<recording_stream_factory> client{client_transport, config};
@@ -2412,6 +2441,7 @@ namespace httpant::testing {
             route_writes_to(server_transport, client_transport);
 
             measured_body body;
+            // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): test size constant cannot overflow
             body.data.resize(48 * 1024, std::byte{'x'});
             auto request_operation = http::coroutine::request(client,
                                                               http::request{
@@ -2426,6 +2456,7 @@ namespace httpant::testing {
             route_writes_to(client_transport, server_transport);
 
             auto request = run_sync(http::coroutine::receive(server));
+            // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): test size constant cannot overflow
             expect(body.largest_request == 16u * 1024u);
             expect(body.reads >= 4_u);
             expect(read_body_text(request.body).size() == body.data.size());
@@ -3014,11 +3045,8 @@ namespace httpant::testing {
         // RFC 9114 §7.1 — "When a stream terminates cleanly, if the last frame on
         // the stream was truncated, this MUST be treated as a connection error of
         // type H3_FRAME_ERROR." The rule is generic over streams, so a request
-        // stream whose HEADERS frame is truncated by FIN (the frame declares more
-        // QPACK bytes than the stream has) closes the connection — httpant
-        // buffers partial frames and only forwards complete ones to nghttp3, so
-        // the truncation is intercepted here before the library ever sees the
-        // frame. A stream that instead terminates at a frame boundary without a
+        // stream whose HEADERS frame is truncated by FIN closes the connection.
+        // A stream that instead terminates at a frame boundary without a
         // complete message keeps the §4.1 H3_REQUEST_INCOMPLETE stream error
         // (see http3_request_incomplete_at_frame_boundary_fin).
         "http3_truncated_request_is_a_connection_error"_test = [] {
@@ -3035,9 +3063,8 @@ namespace httpant::testing {
                 std::byte{0x01},                  // HEADERS type
                 std::byte{0x40}, std::byte{0x50}, // length 80 (2-byte varint)
                 std::byte{0x00}, std::byte{0x00}, // QPACK field-section prefix
-                std::byte{0x2a}, std::byte{0x07}, // literal ":status"...
+                std::byte{0xd1}, std::byte{0xd7}, std::byte{0xc1}, std::byte{0x50}, std::byte{0x04},
             };
-            truncated.resize(9); // only 7 payload bytes
 
             transport.announce(0, http::stream_access::bidirectional);
             transport.feed(0, std::span<const std::byte>{truncated.data(), truncated.size()}, true);

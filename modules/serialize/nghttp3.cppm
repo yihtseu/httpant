@@ -46,20 +46,15 @@ export namespace http::v3 {
 
         template <body_stream Body, template <class> class Queue>
         inline auto fill_outbound_body(Body& body, outbound_body_state<Queue>& state) -> http::detail::operation<void> {
-            state.data.resize(body_buffer_limit);
-            auto size = co_await body.async_read(std::span{state.data}, co_await current_stop_token());
-            if (size > state.data.size())
+            std::vector<std::byte> data(body_buffer_limit);
+            auto size = co_await body.async_read(std::span{data}, co_await current_stop_token());
+            if (state.terminated)
+                co_return;
+            if (size > data.size())
                 throw usage_error("http/3: body source returned an invalid byte count");
-            state.data.resize(size);
-            state.acknowledged = 0;
-            state.offered = false;
+            data.resize(size);
+            state.data = std::move(data);
             state.eof = size == 0;
-        }
-        // Parks pump_outbound_body while a body chunk has been offered to nghttp3 but
-        // not yet released. flush() releases a chunk once the transport accepts its
-        // copy; a flush already running for another stream may still hold the gate.
-        template <template <class> class Queue> inline auto outbound_ack(outbound_body_state<Queue>& state) {
-            return http::detail::park_until{state.ack_waiter, [&state] { return state.data.empty() || !state.offered; }};
         }
 
         template <body_stream Body, stream_factory S, template <class> class Queue>
@@ -67,22 +62,19 @@ export namespace http::v3 {
                                        endpoint_runtime<S, Queue>& runtime) -> http::detail::operation<void> {
             for (;;) {
                 co_await runtime.flush();
-                if (!state.eof && state.data.empty()) {
-                    co_await fill_outbound_body(body, state);
-                    check(nghttp3_conn_resume_stream(connection, stream_id), "resume_stream");
-                    continue;
-                }
-                if (state.eof && state.data.empty())
+                if (state.terminated || state.eof)
                     co_return;
-                // The current chunk has been offered to nghttp3 and is waiting for
-                // the transport. Wait for acked_stream_data to clear it instead of
-                // re-entering flush() and busy-polling.
-                co_await outbound_ack(state);
+                if (!state.data.empty())
+                    throw usage_error("http/3: body provider made no progress");
+                co_await fill_outbound_body(body, state);
+                if (state.terminated)
+                    co_return;
+                check(nghttp3_conn_resume_stream(connection, stream_id), "resume_stream");
             }
         }
 
         template <template <class> class Queue>
-        inline auto read_outbound_body(nghttp3_conn*, std::int64_t, nghttp3_vec* vec, std::size_t veccnt, std::uint32_t* flags, void* user_data,
+        inline auto read_outbound_body(nghttp3_conn*, std::int64_t id, nghttp3_vec* vec, std::size_t veccnt, std::uint32_t* flags, void* user_data,
                                        void* stream_user_data) noexcept -> nghttp3_ssize {
             auto& ctx = *static_cast<conn_context<Queue>*>(user_data);
             try {
@@ -99,14 +91,9 @@ export namespace http::v3 {
                 }
                 if (state->data.empty())
                     return NGHTTP3_ERR_WOULDBLOCK;
-                if (state->offered)
-                    return NGHTTP3_ERR_WOULDBLOCK;
-
-                vec[0].base = reinterpret_cast<std::uint8_t*>(state->data.data());
-                vec[0].len = state->data.size();
-                state->offered = true;
-                if (state->eof)
-                    *flags |= NGHTTP3_DATA_FLAG_EOF;
+                auto& data = ctx.inputs[id].retained.emplace_back(std::exchange(state->data, {}));
+                vec[0].base = reinterpret_cast<std::uint8_t*>(data.data());
+                vec[0].len = data.size();
                 return 1;
             } catch (...) {
                 ctx.core.pending_callback_failure = std::current_exception();

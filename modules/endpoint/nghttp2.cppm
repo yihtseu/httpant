@@ -91,6 +91,7 @@ export namespace http::v2 {
             auto operator=(const endpoint_runtime&) -> endpoint_runtime& = delete;
 
             auto start() -> http::detail::operation<void> {
+                rethrow_connection_error(context_);
                 if (started_)
                     co_return;
                 started_ = true;
@@ -145,8 +146,7 @@ export namespace http::v2 {
             }
 
             auto flush() -> http::detail::operation<void> {
-                flush_output(session_.get(), context_);
-                co_await write_and_clear(transport_, context_);
+                co_await write_pending();
                 if (context_.core.pending_callback_failure)
                     std::rethrow_exception(std::exchange(context_.core.pending_callback_failure, {}));
                 rethrow_connection_error(context_);
@@ -159,8 +159,7 @@ export namespace http::v2 {
             auto flush_credit() -> http::detail::operation<void> {
                 if (context_.core.connection_error)
                     co_return;
-                flush_output(session_.get(), context_);
-                co_await write_and_clear(transport_, context_);
+                co_await write_pending();
             }
 
             // RFC 9113 §6.9 — return flow-control credit as the application consumes
@@ -250,6 +249,7 @@ export namespace http::v2 {
                 check(nghttp2_session_terminate_session(session_.get(), code), "terminate_session");
                 flush_output(session_.get(), context_);
                 context_.core.connection_error = std::make_exception_ptr(protocol_error{error_info{
+                                                                                            .scope = error_scope::connection,
                                                                                             .condition = error_condition::timeout,
                                                                                             .exchange_identity = std::nullopt,
                                                                                             .library_code = std::nullopt,
@@ -275,6 +275,25 @@ export namespace http::v2 {
             }
 
         private:
+            auto write_pending() -> http::detail::operation<void> {
+                co_await writes_.lock();
+                std::exception_ptr error;
+                try {
+                    if (write_failure_)
+                        std::rethrow_exception(write_failure_);
+                    flush_output(session_.get(), context_);
+                    co_await write_and_clear(transport_, context_);
+                } catch (...) {
+                    error = write_failure_ = std::current_exception();
+                    fail_connection(error);
+                }
+                writes_.unlock();
+                if (error) {
+                    co_await http::detail::dispatch_wakeups{wakeups_};
+                    std::rethrow_exception(error);
+                }
+            }
+
             auto read_loop() -> http::detail::operation<void> {
                 std::exception_ptr failure;
                 try {
@@ -290,6 +309,7 @@ export namespace http::v2 {
                             // application does not have to parse a bare runtime_error.
                             auto code = context_.core.goaway_received ? context_.goaway_error_code : static_cast<std::uint32_t>(NGHTTP2_NO_ERROR);
                             throw protocol_error{error_info{
+                                                     .scope = error_scope::connection,
                                                      .condition = error_condition::peer_closed,
                                                      .exchange_identity = std::nullopt,
                                                      .library_code = std::nullopt,
@@ -313,6 +333,7 @@ export namespace http::v2 {
                             co_await flush();
                             throw protocol_error(
                                 error_info{
+                                    .scope = error_scope::connection,
                                     .condition = condition_from_reset_code(code),
                                     .exchange_identity = std::nullopt,
                                     .library_code = static_cast<int>(result),
@@ -331,6 +352,7 @@ export namespace http::v2 {
                             // the termination with the code that went on the wire.
                             auto code = context_.sent_goaway_error_code.value_or(NGHTTP2_PROTOCOL_ERROR);
                             throw protocol_error{error_info{
+                                                     .scope = error_scope::connection,
                                                      .condition = condition_from_reset_code(code),
                                                      .exchange_identity = std::nullopt,
                                                      .library_code = context_.library_error_code,
@@ -369,6 +391,8 @@ export namespace http::v2 {
             session_handle& session_;
             session_context<Queue>& context_;
             http::detail::wake_queue<Queue> wakeups_{};
+            http::detail::flush_gate writes_{};
+            std::exception_ptr write_failure_{};
             bool started_{false};
             // Declared last: destroyed first, while the state its reader uses lives.
             http::detail::operation_scope scope_{};
@@ -390,7 +414,7 @@ export namespace http::v2 {
         // throws (client requests) or returns quietly (server responses).
         template <byte_stream S, body_stream Body, template <class> class Queue>
         inline auto stream_outbound_body(endpoint_runtime<S, Queue>& runtime, nghttp2_session* session, session_context<Queue>& ctx, std::int32_t stream_id,
-                                         std::shared_ptr<stream_data<Queue>> sd, outbound_body_state& outbound, body_bridge<Body>& bridge, bool fail_on_close)
+                                         std::shared_ptr<stream_data<Queue>> sd, outbound_body_state& outbound, body_bridge<Body>& bridge)
             -> http::detail::operation<void> {
             struct body_borrow {
                 body_bridge<Body>& bridge;
@@ -401,17 +425,13 @@ export namespace http::v2 {
             } borrow{bridge};
             // The peer may close the stream while the initial headers are written.
             if (sd->core.closed || sd->core.aborted) {
-                if (fail_on_close)
-                    throw_stream_abort(*sd);
-                co_return;
+                throw_stream_abort(*sd);
             }
             for (;;) {
                 auto body_eof = co_await bridge.refill();
                 while (!body_eof && !send_window_available(session, stream_id)) {
                     if (!ctx.core.outbound_bodies.contains(stream_id)) {
-                        if (fail_on_close)
-                            throw_stream_abort(*sd);
-                        co_return;
+                        throw_stream_abort(*sd);
                     }
                     // The driver latches a connection failure and aborts the stream,
                     // so a suspended sender fails fast with the typed error.
@@ -420,9 +440,7 @@ export namespace http::v2 {
                     co_await send_window(ctx, sd);
                 }
                 if (!ctx.core.outbound_bodies.contains(stream_id)) {
-                    if (fail_on_close)
-                        throw_stream_abort(*sd);
-                    co_return;
+                    throw_stream_abort(*sd);
                 }
                 if (outbound.deferred) {
                     outbound.deferred = false;
@@ -430,12 +448,13 @@ export namespace http::v2 {
                 }
                 co_await runtime.flush();
                 if (!ctx.core.outbound_bodies.contains(stream_id) && !body_eof) {
-                    if (fail_on_close)
+                    throw_stream_abort(*sd);
+                }
+                if (body_eof) {
+                    if (sd->peer_reset_code || sd->core.aborted)
                         throw_stream_abort(*sd);
                     co_return;
                 }
-                if (body_eof)
-                    co_return;
             }
         }
 

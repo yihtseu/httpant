@@ -58,9 +58,9 @@ export namespace http::io::net {
             int flags = 0;
             int events = 1;
             std::uint64_t offset = 0;
-            native_io::socket_address address;
+            native_io::socket_address address{};
             std::chrono::steady_clock::time_point deadline{};
-            std::shared_ptr<handle_state> keepalive;
+            std::shared_ptr<handle_state> keepalive{};
         };
         template <class Sequence, class Buffer>
         concept buffer_sequence = requires(const Sequence& sequence) {
@@ -71,8 +71,10 @@ export namespace http::io::net {
         auto set_buffers(specification<Queue>& spec, const Sequence& sequence) noexcept -> bool {
             auto end = net::buffer_sequence_end(sequence);
             auto it = net::buffer_sequence_begin(sequence);
-            for (; it != end && spec.buffer_count < native_io::max_buffers; ++it) {
+            for (; it != end; ++it) {
                 Buffer b{*it};
+                if (b.size() && spec.buffer_count == native_io::max_buffers)
+                    return false;
                 if (b.size())
                     spec.buffers[spec.buffer_count++] = {const_cast<void*>(static_cast<const void*>(b.data())), b.size()};
             }
@@ -96,13 +98,13 @@ export namespace http::io::net {
                 Network, stdexec::completion_signatures<typename value_sig<Value>::type, stdexec::set_error_t(std::error_code), stdexec::set_stopped_t()>,
                 signatures<Value>>;
             specification<Queue> spec;
-            [[no_unique_address]] Finish finish;
+            Finish finish;
             auto get_env() const noexcept -> environment<Queue> { return {spec.resource}; }
             template <class R> struct op : native_io::request {
                 using operation_state_concept = stdexec::operation_state_t;
                 R receiver;
                 detail::resource<Queue> resource;
-                [[no_unique_address]] Finish finish;
+                Finish finish;
                 std::shared_ptr<handle_state> keepalive;
                 bool oversized;
                 struct on_stop {
@@ -461,7 +463,7 @@ export namespace http::io::net {
         struct access {
             template <class Protocol, template <class> class Queue>
             static auto spec(basic_socket<Protocol, Queue>& socket, native_io::operation kind) noexcept -> specification<Queue> {
-                return {.kind = kind, .resource = socket.resource_, .file = socket.native_handle(), .keepalive = socket.state_};
+                return {.kind = kind, .resource = socket.resource_, .file = socket.native_handle(), .address = {}, .keepalive = socket.state_};
             }
             template <class Protocol> static auto address(const ip::basic_endpoint<Protocol>& ep) noexcept -> native_io::socket_address {
                 native_io::socket_address a;
@@ -614,7 +616,7 @@ export namespace http::io::net {
         }
         template <class Protocol, template <class> class Queue, detail::buffer_sequence<mutable_buffer> Buffers>
         auto operator()(basic_datagram_socket<Protocol, Queue>& socket, socket_base::message_flags flags, const Buffers& buffers,
-                        typename Protocol::endpoint& ep) const noexcept {
+                        typename Protocol::endpoint&) const noexcept {
             auto spec = detail::access::spec(socket, native_io::operation::receive_from);
             spec.oversized = !detail::set_buffers<mutable_buffer>(spec, buffers);
             spec.flags = flags;

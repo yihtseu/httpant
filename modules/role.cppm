@@ -19,14 +19,39 @@ export namespace http {
     // server MUST NOT send content in the response."
     // RFC 9110 §9.3.6 — a successful CONNECT response must not carry content (the
     // connection becomes a tunnel, RFC 9112 §9.6).
-    // RFC 9110 §15.2 / §15.3.5 / §15.3.6 / §15.4.5 — 1xx, 204, 205, and 304
-    // responses are terminated by the end of the header section and cannot
-    // contain content (status_allows_body).
     [[nodiscard]] constexpr auto response_has_body(method m, status s) -> bool {
         return m != method::HEAD && !(m == method::CONNECT && is_successful(s)) && status_allows_body(s);
     }
 
     namespace detail {
+
+        inline void validate_inform(const response& head) {
+            if (!is_informational(head.status) || head.status == 101)
+                throw usage_error("inform requires an interim status other than 101");
+            if (find_header(head.fields, "content-length") || find_header(head.fields, "transfer-encoding"))
+                throw usage_error("interim response cannot declare framing");
+        }
+
+        inline void prepare_response(response& head, method m) {
+            if (!prepare_fields(head.fields, false))
+                throw usage_error("invalid response field");
+            if (auto length = find_header(head.fields, "content-length")) {
+                if (head.status == 204 || is_informational(head.status) || (m == method::CONNECT && is_successful(head.status)))
+                    throw usage_error("content-length forbidden for this response");
+                if (head.status == 205 && length->find_first_not_of('0') != std::string_view::npos)
+                    throw usage_error("205 requires zero content length");
+            }
+        }
+
+        template <typename Make> auto response_fields(const response& head, std::array<char, 3>& status, Make make) {
+            auto end = std::to_chars(status.data(), status.data() + status.size(), head.status.code()).ptr;
+            std::vector<decltype(make(":status", std::string_view{}))> fields;
+            fields.reserve(head.fields.size() + 1);
+            fields.push_back(make(":status", {status.data(), end}));
+            for (const auto& field : head.fields)
+                fields.push_back(make(field.name, field.value));
+            return fields;
+        }
 
         // The engine's diagnostic prefix, declared by every server type that mints an
         // exchange token ("http/1.1: ", "http/2: ", "http/3: "). The protocol's text is

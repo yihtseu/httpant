@@ -41,6 +41,7 @@ export namespace http::v1 {
 
             try {
                 co_await detail::write_request(transport_, head, body);
+                closed_ = http::field_contains_token(head.fields, "connection", "close");
             } catch (...) {
                 // write_request validates the head before the first byte leaves and
                 // then streams head and body; both stages land here. Once any part

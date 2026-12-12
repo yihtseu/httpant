@@ -132,6 +132,22 @@ export namespace http::v1 {
             };
         }
 
+        auto inform(const exchange_token& token, http::response head) -> http::detail::operation<void> {
+            token.check_owner(*this);
+            if (closed_ || !token.valid() || token.handle() != active_exchange_ || active_exchange_->responded)
+                throw usage_error("http/1.1: inactive exchange");
+            if (parser_.state().http_minor == 0)
+                throw usage_error("http/1.1: interim response requires HTTP/1.1");
+            http::detail::validate_inform(head);
+            auto data = serialize_head(head, active_exchange_->request_method);
+            try {
+                co_await http::detail::write_all(transport_, std::span<const std::byte>{data});
+            } catch (...) {
+                closed_ = true;
+                throw;
+            }
+        }
+
         // Stream the response head and body. For HEAD or a successful CONNECT the
         // body is suppressed on the wire (no content is sent).
         template <body_stream Body> auto respond(exchange_token token, http::response head, Body& body) -> http::detail::operation<void> {
@@ -147,6 +163,8 @@ export namespace http::v1 {
             // connection; responding consumes the token (the exchange record moves
             // out), so a second respond with the same token fails the check above.
             token.check_owner(*this);
+            if (is_informational(head.status) && (head.status != 101 || !parser_.connection_upgraded() || token.handle()->request_method == method::CONNECT))
+                throw usage_error("http/1.1: respond requires a final status or protocol switch");
             auto exchange = token.take_handle();
             if (active_exchange_ != exchange || exchange->responded)
                 throw usage_error("http/1.1: exchange token does not belong to server");
@@ -179,7 +197,7 @@ export namespace http::v1 {
             bool close_delimited = !suppress_body && !find_header(head.fields, "content-length") && !find_header(head.fields, "transfer-encoding");
             try {
                 if (suppress_body) {
-                    co_await detail::write_response_head(transport_, head);
+                    co_await detail::write_response_head(transport_, head, exchange->request_method);
                 } else {
                     co_await detail::write_response(transport_, head, body);
                 }
@@ -194,9 +212,9 @@ export namespace http::v1 {
             // RFC 9112 §9.6 — close after a "close" option, a 101 switch
             // (RFC 9110 §15.2.2), a successful CONNECT tunnel (RFC 9110 §9.3.6), or
             // a close-delimited response (RFC 9112 §6.3 item 8).
-            bool switched =
+            switched_ =
                 parser_.connection_upgraded() && (head.status == 101 || (exchange->request_method == method::CONNECT && is_successful(head.status)));
-            if (close_requested_ || switched || close_delimited || http::field_contains_token(head.fields, "connection", "close"))
+            if (close_requested_ || switched_ || close_delimited || http::field_contains_token(head.fields, "connection", "close"))
                 closed_ = true;
             exchange->responded = true;
         }
@@ -207,7 +225,7 @@ export namespace http::v1 {
     public:
         [[nodiscard]] auto should_close() const noexcept -> bool { return close_requested_ || closed_ || parser_.connection_closed(); }
 
-        [[nodiscard]] auto upgraded() const noexcept -> bool { return parser_.connection_upgraded(); }
+        [[nodiscard]] auto upgraded() const noexcept -> bool { return switched_; }
 
         [[nodiscard]] auto take_pending() -> std::vector<std::byte> { return parser_.take_pending(); }
 
@@ -217,6 +235,7 @@ export namespace http::v1 {
         std::shared_ptr<exchange_state> active_exchange_{};
         bool close_requested_{false};
         bool closed_{false};
+        bool switched_{false};
     };
 
 } // namespace http::v1

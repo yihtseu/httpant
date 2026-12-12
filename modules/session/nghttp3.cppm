@@ -46,6 +46,7 @@ export namespace http::v3 {
 
     namespace detail {
 
+        // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): constant cannot overflow
         inline constexpr std::size_t io_buffer_size = 16 * 1024;
         inline constexpr std::size_t body_buffer_limit = io_buffer_size;
         inline constexpr std::size_t field_entry_overhead = 32;
@@ -93,12 +94,10 @@ export namespace http::v3 {
 
         template <template <class> class Queue = http::queues::local> struct outbound_body_state {
             std::vector<std::byte> data{};
-            std::size_t acknowledged{0};
-            bool offered{false};
+            bool terminated{false};
             bool eof{false};
-            // The sending side is over: the peer acknowledged the FIN, or the
-            // stream or connection ended first.
-            bool finished{false};
+            bool fin_acknowledged{false};
+            std::optional<std::uint64_t> reset{};
             http::detail::waiter_slot<Queue> ack_waiter{};
 
             void resume_ack_waiter() noexcept { ack_waiter.resume(); }
@@ -108,7 +107,17 @@ export namespace http::v3 {
         // definition lives in endpoint/nghttp3.cppm, which imports this partition.
         template <stream_factory S, template <class> class Queue = http::queues::local> class endpoint_runtime;
 
+        struct acknowledgement {
+            std::size_t size{};
+            bool fin{};
+            bool ready{};
+        };
+
         struct stream_input_state {
+            std::uint64_t remaining{};
+            std::deque<std::vector<std::byte>> retained{};
+            std::size_t acknowledged{};
+            std::deque<std::shared_ptr<acknowledgement>> writes{};
             stream_kind kind{stream_kind::request};
             bool stream_type_known{false};
             bool settings_seen{false};
@@ -117,6 +126,7 @@ export namespace http::v3 {
             bool closed{false};
             bool fin_acknowledged{false};
             bool finished{false};
+            bool discarded{false};
         };
 
         template <template <class> class Queue = http::queues::local> struct conn_context {
@@ -125,7 +135,7 @@ export namespace http::v3 {
             // malformed request, H3_MESSAGE_ERROR) are delivered to receive() one at
             // a time instead of failing the connection; the connection and its other
             // exchanges keep running.
-            http::queues::buffer<std::exception_ptr, Queue> server_stream_failures{};
+            http::queues::buffer<std::exception_ptr> server_stream_failures{};
 
             bool is_client{false};
             std::int64_t local_control_stream_id{-1};
@@ -183,18 +193,8 @@ export namespace http::v3 {
                 static_cast<void>(nghttp3_conn_close_stream(conn, stream_id, code));
         }
 
-        // Marks an outbound body terminal and wakes its ACK waiter. A
-        // pump_outbound_body parked on the ACK wait must wake to a terminal state
-        // (retained chunk dropped, eof set — mirroring the stream-reset treatment in
-        // flush_output) so it co_returns instead of re-parking on a state the map no
-        // longer holds, which nothing would ever resume again. The caller then
-        // surfaces the stream/connection error as it already does.
         template <template <class> class Queue> inline void terminate_outbound_body(outbound_body_state<Queue>& body) {
-            body.data.clear();
-            body.acknowledged = 0;
-            body.offered = false;
-            body.eof = true;
-            body.finished = true;
+            body.terminated = true;
             body.resume_ack_waiter();
         }
 
@@ -219,6 +219,8 @@ export namespace http::v3 {
                 // that nested resume would dereference a dangling iterator.
                 auto body = std::move(it->second);
                 ctx.core.outbound_bodies.erase(it);
+                if (!body->fin_acknowledged)
+                    body->reset = app_error_code;
                 terminate_outbound_body(*body);
             }
         }
@@ -249,14 +251,18 @@ export namespace http::v3 {
                 if (!armed)
                     return;
                 ctx.core.outbound_bodies.erase(stream_id);
-                if (open_streams == nullptr)
+                if (open_streams == nullptr) {
+                    if (submitted)
+                        static_cast<void>(nghttp3_conn_close_stream(conn, stream_id, NGHTTP3_H3_REQUEST_CANCELLED));
                     return;
+                }
                 ctx.core.streams.erase(stream_id);
                 open_streams->erase(stream_id);
                 // RFC 9114 §8.1 — H3_REQUEST_CANCELLED: "used when the request or its
                 // response (including pushed response) is cancelled."
                 if (submitted)
                     static_cast<void>(nghttp3_conn_close_stream(conn, stream_id, NGHTTP3_H3_REQUEST_CANCELLED));
+                ctx.inputs.erase(stream_id);
             }
 
             void disarm() noexcept { armed = false; }
@@ -273,6 +279,7 @@ export namespace http::v3 {
             record_connection_error(ctx, conn, code);
             return http::detail::make_protocol_error<error_prefix>(
                 error_info{
+                    .scope = error_scope::connection,
                     .condition = error_condition::malformed_frame,
                     .exchange_identity = std::nullopt,
                     .library_code = std::nullopt,
@@ -338,6 +345,7 @@ export namespace http::v3 {
             record_stream_error(ctx, conn, stream_id, code);
             return http::detail::make_protocol_error<error_prefix>(
                 error_info{
+                    .scope = error_scope::stream,
                     .condition = error_condition::malformed_message,
                     .exchange_identity = static_cast<std::uint64_t>(stream_id),
                     .library_code = liberr,
@@ -378,9 +386,9 @@ export namespace http::v3 {
             // outbound-bodies entry when the pump returns — erasing from a map while
             // iterating it is undefined behavior.
             auto outbound_bodies = std::exchange(ctx.core.outbound_bodies, {});
+            http::detail::fail_connection(ctx.core, std::move(failure));
             for (auto& [_, body] : outbound_bodies)
                 terminate_outbound_body(*body);
-            http::detail::fail_connection(ctx.core, std::move(failure));
         }
 
         [[nodiscard]] inline auto reset_code(const std::exception_ptr& failure) -> std::optional<std::uint64_t> {

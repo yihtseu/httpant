@@ -515,8 +515,8 @@ export namespace native_io {
                         r->error = io_error(::WSAGetLastError());
                         r->result_ready = true;
                     } else if (ready) {
-                        r->result =
-                            (fd.revents & POLLIN && r->events & 1 ? 1 : 0) | (fd.revents & POLLOUT && r->events & 2 ? 2 : 0) | (fd.revents & POLLERR ? 4 : 0);
+                        r->result = (fd.revents & (POLLIN | POLLHUP) && r->events & 1 ? 1 : 0) | (fd.revents & POLLOUT && r->events & 2 ? 2 : 0) |
+                                    (fd.revents & (POLLERR | POLLNVAL) || ((fd.revents & POLLHUP) && !(r->events & 1)) ? 4 : 0);
                         r->result_ready = true;
                     }
                 }

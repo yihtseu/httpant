@@ -65,49 +65,6 @@ export namespace http::v3 {
             check(nghttp3_conn_close_stream(conn, id, NGHTTP3_H3_NO_ERROR), "close_stream");
         }
 
-        // Serializes flush_output so only one coroutine may be inside
-        // nghttp3_conn_writev_stream / async_write / add_write_offset at a time.
-        // nghttp3 does not advance its write offset until add_write_offset, so a
-        // second flush entering while the first is suspended in async_write would
-        // receive the same unsent batch and duplicate bytes on the wire.
-        // Waiters are released only by the holder's unlock(), so a holder stuck
-        // forever inside a transport write would strand the queue. The transport
-        // contract covers this: every stream_factory operation takes a stop token and
-        // must complete — with an error once the connection has failed — so the
-        // holder always reaches unlock() and the queue drains. This gate relies on
-        // that contract.
-        template <template <class> class Queue = http::queues::local> struct flush_gate {
-            bool locked{false};
-            http::queues::buffer<std::coroutine_handle<>, Queue> waiters{};
-
-            struct lock_awaiter {
-                flush_gate& gate;
-
-                [[nodiscard]] bool await_ready() const noexcept { return false; }
-                auto await_suspend(std::coroutine_handle<> handle) noexcept -> bool {
-                    if (!gate.locked) {
-                        gate.locked = true;
-                        return false;
-                    }
-                    gate.waiters.push_back(handle);
-                    return true;
-                }
-                void await_resume() const noexcept {}
-            };
-
-            [[nodiscard]] auto lock() noexcept -> lock_awaiter { return {*this}; }
-
-            void unlock() noexcept {
-                if (waiters.empty()) {
-                    locked = false;
-                    return;
-                }
-                auto handle = waiters.front();
-                waiters.pop_front();
-                handle.resume();
-            }
-        };
-
         template <stream_factory S, template <class> class Queue> class endpoint_runtime {
         public:
             using stream_pointer = std::shared_ptr<typename S::stream_type>;
@@ -196,16 +153,13 @@ export namespace http::v3 {
             }
 
         private:
-            // Flushes each nghttp3_conn_writev_stream batch. Only bytes the transport
-            // accepted advance the nghttp3 write offset, and buffer release is awaited
-            // before spans can change. Each batch is copied, so nghttp3's retained
-            // chunks are released as soon as the transport accepts the copy; peer
-            // acknowledgements are awaited by children and never pace the writes.
             auto flush_output(std::stop_token stop) -> http::detail::operation<void> {
                 std::int64_t sid = -1;
                 int fin = 0;
                 nghttp3_vec vec[8];
                 for (;;) {
+                    if (context_.core.connection_error)
+                        std::rethrow_exception(context_.core.connection_error);
                     auto n = nghttp3_conn_writev_stream(connection_, &sid, &fin, vec, 8);
                     if (n < 0) {
                         rethrow_callback_failure(context_);
@@ -215,6 +169,7 @@ export namespace http::v3 {
                         auto code = nghttp3_err_infer_quic_app_error_code(static_cast<int>(n));
                         record_connection_error(context_, connection_, code);
                         throw protocol_error{error_info{
+                                                 .scope = error_scope::connection,
                                                  .condition = error_condition::malformed_frame,
                                                  .exchange_identity = std::nullopt,
                                                  .library_code = static_cast<int>(n),
@@ -251,20 +206,23 @@ export namespace http::v3 {
                         while (!remaining.empty()) {
                             auto result = co_await stream->async_write(remaining, false, stop);
                             co_await std::move(result.buffer_release);
+                            if (!streams_.contains(sid))
+                                break;
                             if (result.accepted == 0)
                                 throw usage_error("transport: stream write made no progress");
                             if (result.accepted > remaining.size())
                                 throw usage_error("transport: stream write accepted too many bytes");
                             check(nghttp3_conn_add_write_offset(connection_, sid, static_cast<nghttp3_ssize>(result.accepted)), "add_write_offset");
-                            check(nghttp3_conn_add_ack_offset(connection_, sid, result.accepted), "add_ack_offset");
                             await_acknowledgement(sid, std::move(result.acknowledgement), result.accepted, false);
                             remaining = remaining.subspan(result.accepted);
                         }
-                        if (fin != 0) {
+                        if (fin != 0 && streams_.contains(sid)) {
                             // nghttp3 reports a zero-byte write offset once
                             // the FIN has been handed to the transport.
                             auto result = co_await stream->async_write(std::span<const std::byte>{}, true, stop);
                             co_await std::move(result.buffer_release);
+                            if (!streams_.contains(sid))
+                                continue;
                             if (result.accepted != 0)
                                 throw usage_error("transport: FIN-only write accepted bytes");
                             check(nghttp3_conn_add_write_offset(connection_, sid, 0), "add_write_offset");
@@ -272,29 +230,47 @@ export namespace http::v3 {
                         }
                     } catch (const http::stream_reset& reset) {
                         abandon(sid, reset);
+                        if (critical(sid))
+                            std::rethrow_exception(context_.core.connection_error);
                     }
                 }
             }
 
             template <typename Acknowledgement> void await_acknowledgement(std::int64_t sid, Acknowledgement acknowledgement, std::size_t accepted, bool fin) {
+                auto write = std::make_shared<detail::acknowledgement>(accepted, fin, false);
+                context_.inputs[sid].writes.push_back(write);
                 ++unacknowledged_;
-                scope_.spawn(acknowledge(sid, std::move(acknowledgement), accepted, fin));
+                scope_.spawn(acknowledge(sid, std::move(acknowledgement), std::move(write)));
             }
 
             // A FIN acknowledgement completes the stream's sending side; shutdown
             // waits for every acknowledgement before closing the connection.
             template <typename Acknowledgement>
-            auto acknowledge(std::int64_t sid, Acknowledgement acknowledgement, std::size_t accepted, bool fin) -> http::detail::operation<void> {
+            auto acknowledge(std::int64_t sid, Acknowledgement acknowledgement, std::shared_ptr<detail::acknowledgement> write)
+                -> http::detail::operation<void> {
                 try {
                     auto acknowledged = co_await std::move(acknowledgement);
-                    if (acknowledged > accepted)
-                        throw usage_error("transport: stream write acknowledged too many bytes");
-                    if (fin && streams_.contains(sid)) {
+                    if (acknowledged != write->size)
+                        throw usage_error("transport: incomplete or excessive stream acknowledgement");
+                    write->ready = true;
+                    auto pos = context_.inputs.find(sid);
+                    bool fin = false;
+                    if (pos != context_.inputs.end() && streams_.contains(sid)) {
+                        auto& writes = pos->second.writes;
+                        while (!writes.empty() && writes.front()->ready) {
+                            auto item = std::move(writes.front());
+                            writes.pop_front();
+                            check(nghttp3_conn_add_ack_offset(connection_, sid, item->size), "add_ack_offset");
+                            rethrow_callback_failure(context_);
+                            fin = item->fin;
+                        }
+                    }
+                    if (fin) {
                         {
                             http::detail::wake_scope scope{wakeups_};
                             context_.inputs[sid].fin_acknowledged = true;
                             if (auto it = context_.core.outbound_bodies.find(sid); it != context_.core.outbound_bodies.end()) {
-                                it->second->finished = true;
+                                it->second->fin_acknowledged = true;
                                 it->second->resume_ack_waiter();
                             }
                             close_finished_stream(context_, connection_, sid);
@@ -312,17 +288,33 @@ export namespace http::v3 {
                     acknowledged_.resume();
             }
 
-            // RFC 9114 §4.1.1 — the peer abandoned this one stream (STOP_SENDING);
-            // close it at the sole protocol owner and keep the other streams running.
-            // Abandon the retained body chunk so a pump_outbound_body parked on ACK
-            // wakes and exits instead of waiting for an ACK that can no longer arrive.
+            auto critical(std::int64_t id) const -> bool {
+                return bound_streams_.contains(id) || context_.remote_control_stream_id == id || context_.remote_qpack_encoder_stream_id == id ||
+                       context_.remote_qpack_decoder_stream_id == id;
+            }
+
+            auto close_critical() -> http::detail::operation<void> {
+                if (!std::exchange(context_.connection_close_started, true)) {
+                    try {
+                        co_await transport_.async_close(application_error{NGHTTP3_H3_CLOSED_CRITICAL_STREAM});
+                    } catch (...) {
+                        co_return;
+                    }
+                }
+            }
+
             void abandon(std::int64_t sid, const http::stream_reset& reset) {
+                if (critical(sid)) {
+                    auto error = make_frame_error(context_, connection_, NGHTTP3_H3_CLOSED_CRITICAL_STREAM, "critical stream reset");
+                    scope_.spawn(close_critical());
+                    fail_connection(context_, std::make_exception_ptr(error));
+                    return;
+                }
                 if (streams_.erase(sid) == 0)
                     return;
-                if (auto it = context_.core.outbound_bodies.find(sid); it != context_.core.outbound_bodies.end())
-                    terminate_outbound_body(*it->second);
-                if (nghttp3_conn_close_stream(connection_, sid, reset.error_code.value) != 0)
+                if (nghttp3_conn_close_stream(connection_, sid, reset.error_code.value) != 0 || context_.core.outbound_bodies.contains(sid))
                     mark_stream_closed(context_, sid, reset.error_code.value);
+                context_.inputs.erase(sid);
             }
 
             auto accept_loop() -> http::detail::operation<void> {
@@ -345,16 +337,9 @@ export namespace http::v3 {
                     co_await read_stream(stream, peer_initiated);
                     co_return;
                 } catch (const http::stream_reset& reset) {
-                    // RFC 9114 §4.1.1 — "Stream errors are expressed as ... resets;
-                    // they do not affect other streams or the connection." Inform the
-                    // sole protocol owner so the stream reaches its terminal state
-                    // (nghttp3 delivers stream_close, which wakes the stream's
-                    // waiters); when nghttp3 never saw the stream, mark it directly.
-                    // The connection and its other in-flight streams keep running.
-                    if (nghttp3_conn_close_stream(connection_, stream_id, reset.error_code.value) != 0)
-                        mark_stream_closed(context_, stream_id, reset.error_code.value);
-                    streams_.erase(stream_id);
-                    context_.inputs.erase(stream_id);
+                    auto input = context_.inputs.find(stream_id);
+                    if (input == context_.inputs.end() || !input->second.discarded)
+                        abandon(stream_id, reset);
                     co_return;
                 } catch (...) {
                     failure = std::current_exception();
@@ -423,15 +408,26 @@ export namespace http::v3 {
                 auto unidirectional = peer_initiated ? accepted_stream_is_unidirectional(context_, connection_, stream->access()) : false;
                 std::array<std::byte, io_buffer_size> buffer;
                 for (;;) {
+                    if (!streams_.contains(stream_id))
+                        co_return;
+                    if (auto it = context_.inputs.find(stream_id); it != context_.inputs.end() && it->second.discarded)
+                        co_return;
                     if (auto it = context_.core.streams.find(stream_id);
                         it != context_.core.streams.end() && it->second->buffered_body_size >= body_buffer_limit) {
-                        co_await body_capacity(it->second);
+                        auto state = it->second;
+                        co_await body_capacity(state);
+                        if (state->core.aborted || state->core.complete)
+                            co_return;
                         continue;
                     }
                     auto capacity = body_buffer_limit;
                     if (auto it = context_.core.streams.find(stream_id); it != context_.core.streams.end())
                         capacity -= it->second->buffered_body_size;
                     auto size = co_await stream->async_read(std::span{buffer}.first(capacity), scope_.stop_token());
+                    if (!streams_.contains(stream_id))
+                        co_return;
+                    if (auto input = context_.inputs.find(stream_id); input != context_.inputs.end() && input->second.discarded)
+                        co_return;
                     // The transport signals fin by returning zero bytes, so the fin
                     // flag passed to process_input is exactly "no bytes this read"; a
                     // partial frame left at fin therefore accumulated from earlier
@@ -464,17 +460,6 @@ export namespace http::v3 {
                         std::rethrow_exception(input_failure);
                     if (size == 0) {
                         reap_closed_streams();
-                        // RFC 9114 §4.1 — "If a client-initiated stream terminates
-                        // without enough of the HTTP message to provide a complete
-                        // response, the server SHOULD abort its response stream with
-                        // the error code H3_REQUEST_INCOMPLETE." The frame-level
-                        // truncations nghttp3 reports are handled as stream errors in
-                        // process_request_stream / forward_stream_input; a request
-                        // stream that reaches FIN while its QPACK field section is
-                        // still blocked is consumed silently by nghttp3 (the FIN is
-                        // buffered until unblocking), so httpant cannot distinguish it
-                        // from a still-decoding stream and delivers EOF without a
-                        // reset.
                         co_return;
                     }
                     co_await flush();
@@ -487,17 +472,22 @@ export namespace http::v3 {
             // QPACK streams and the peer's control / QPACK streams live until
             // connection teardown, so they are never reaped here.
             void reap_closed_streams() {
-                auto connection_lifetime = [this](std::int64_t id) {
-                    return bound_streams_.contains(id) || context_.remote_control_stream_id == id || context_.remote_qpack_encoder_stream_id == id ||
-                           context_.remote_qpack_decoder_stream_id == id;
-                };
                 std::erase_if(streams_, [&](const auto& entry) {
-                    if (connection_lifetime(entry.first))
+                    if (critical(entry.first))
                         return false;
+                    if ((entry.first & 2) != 0) {
+                        auto input = context_.inputs.find(entry.first);
+                        if (input == context_.inputs.end() || !input->second.closed)
+                            return false;
+                        context_.inputs.erase(input);
+                        return true;
+                    }
                     close_finished_stream(context_, connection_, entry.first);
                     auto it = context_.core.streams.find(entry.first);
                     auto input = context_.inputs.find(entry.first);
                     auto finished = input != context_.inputs.end() && input->second.finished;
+                    if (!finished && input != context_.inputs.end() && !input->second.writes.empty())
+                        return false;
                     if (!finished && it != context_.core.streams.end() && !it->second->core.closed)
                         return false;
                     // A server request stream whose state was released early keeps its
@@ -514,7 +504,7 @@ export namespace http::v3 {
             conn_context<Queue>& context_;
             stream_map& streams_;
             std::unordered_set<std::int64_t> bound_streams_{};
-            flush_gate<Queue> flush_gate_{};
+            http::detail::flush_gate flush_gate_{};
             http::detail::wake_queue<Queue> wakeups_{};
             std::size_t unacknowledged_{0};
             http::detail::waiter_slot<Queue> acknowledged_{};

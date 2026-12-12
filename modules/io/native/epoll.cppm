@@ -43,9 +43,7 @@ namespace native_io {
         std::atomic<bool> wake_pending{false};
         bool rescan = false;
         std::map<int, std::uint32_t> registrations;
-        std::counting_semaphore<> work_ready{0};
-        Queue<request*> work;
-        std::atomic<bool> closing{false};
+        detail::file_work<Queue> work;
         std::vector<std::jthread> workers;
         impl() {
             descriptor = ::epoll_create1(EPOLL_CLOEXEC);
@@ -68,10 +66,7 @@ namespace native_io {
                     throw std::system_error(errno, std::generic_category(), "epoll timer registration");
 
             } catch (...) {
-                {
-                    closing = true;
-                }
-                work_ready.release(static_cast<std::ptrdiff_t>(workers.size()));
+                work.close();
                 workers.clear();
                 if (timer >= 0)
                     ::close(timer);
@@ -82,10 +77,7 @@ namespace native_io {
             }
         }
         ~impl() {
-            {
-                closing = true;
-            }
-            work_ready.release(static_cast<std::ptrdiff_t>(workers.size()));
+            work.close();
             workers.clear();
             ::close(timer);
             ::close(wake);
@@ -117,14 +109,7 @@ namespace native_io {
         }
 
         void run_worker() {
-            for (;;) {
-                work_ready.acquire();
-                request* r;
-                while (!work.try_pop(r)) {
-                    if (closing.load(std::memory_order_acquire))
-                        return;
-                    std::this_thread::yield();
-                }
+            while (auto* r = work.take()) {
                 if (!r->cancelled.load(std::memory_order_acquire) && !r->is_closed()) {
                     iovec buffer{r->buffer, std::min<std::size_t>(r->size, std::numeric_limits<int>::max())};
                     ssize_t result;
@@ -357,8 +342,13 @@ namespace native_io {
                             continue;
                         }
                         track(*r);
-                        work_ready.release();
                     } else {
+                        if (r->file != invalid_handle) {
+                            auto fd = static_cast<int>(r->file);
+                            auto flags = ::fcntl(fd, F_GETFL);
+                            if (flags < 0 || (!(flags & O_NONBLOCK) && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0))
+                                throw std::system_error(errno, std::generic_category(), "nonblocking descriptor");
+                        }
                         track(*r);
                     }
                 } catch (const std::system_error& error) {
@@ -441,8 +431,8 @@ namespace native_io {
                 for (auto* r = impl_->active; r; r = r->active_next)
                     if (r->file == fd && state(*r).armed && (events[i].events & (state(*r).filter | EPOLLERR | EPOLLHUP))) {
                         state(*r).ready = true;
-                        r->offset = (events[i].events & EPOLLIN && r->events & 1 ? 1 : 0) | (events[i].events & EPOLLOUT && r->events & 2 ? 2 : 0) |
-                                    (events[i].events & EPOLLERR ? 4 : 0);
+                        r->offset = (events[i].events & (EPOLLIN | EPOLLHUP) && r->events & 1 ? 1 : 0) | (events[i].events & EPOLLOUT && r->events & 2 ? 2 : 0) |
+                                    (events[i].events & EPOLLERR || ((events[i].events & EPOLLHUP) && !(r->events & 1)) ? 4 : 0);
                     }
             }
         }

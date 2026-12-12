@@ -164,7 +164,7 @@ namespace native_io {
                 throw std::system_error(errno, std::generic_category());
 #endif
             return (descriptor.revents & (POLLIN | POLLHUP) && r.events & 1 ? 1 : 0) | (descriptor.revents & POLLOUT && r.events & 2 ? 2 : 0) |
-                   (descriptor.revents & (POLLERR | POLLNVAL) ? 4 : 0);
+                   (descriptor.revents & (POLLERR | POLLNVAL) || ((descriptor.revents & POLLHUP) && !(r.events & 1)) ? 4 : 0);
         }
         template <class Socket> auto asio_wait(Socket& socket, int events, std::error_code& error) -> asio::awaitable<void> {
             using namespace asio::experimental::awaitable_operators;
@@ -177,6 +177,7 @@ namespace native_io {
                 co_return error;
             };
             auto selected = [](auto error) { return error; };
+            // NOLINTNEXTLINE(bugprone-switch-missing-default-case): events & 7 covers 0-7 exhaustively
             switch (events & 7) {
             case 0:
                 error = co_await wait(4);

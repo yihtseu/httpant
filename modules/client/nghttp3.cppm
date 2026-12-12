@@ -66,6 +66,8 @@ export namespace http::v3 {
 
             auto outbound_body = std::make_shared<detail::outbound_body_state<Queue>>();
             co_await detail::fill_outbound_body(body, *outbound_body);
+            if (ctx_.core.connection_error)
+                std::rethrow_exception(ctx_.core.connection_error);
             nghttp3_data_reader reader{.read_data = &detail::read_outbound_body<Queue>};
             if (!outbound_body->eof)
                 ctx_.core.outbound_bodies[stream_id] = outbound_body;
@@ -79,7 +81,8 @@ export namespace http::v3 {
             ctx_.core.outbound_bodies.erase(stream_id);
             guard.disarm();
 
-            runtime_.read(shared_stream, false);
+            if (!sd->core.aborted)
+                runtime_.read(shared_stream, false);
             // The header wait ends when the driver resumes it (end of headers,
             // stream close or abort, connection failure) or when the request's
             // own stop token is stopped.
@@ -102,6 +105,7 @@ export namespace http::v3 {
                     // response, RFC 9114 §4.1.2). The connection and its other
                     // exchanges keep running.
                     throw protocol_error{error_info{
+                                             .scope = error_scope::stream,
                                              .condition = error_condition::stream_reset,
                                              .exchange_identity = static_cast<std::uint64_t>(stream_id),
                                              .library_code = std::nullopt,

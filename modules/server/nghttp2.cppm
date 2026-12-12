@@ -78,7 +78,24 @@ export namespace http::v2 {
 
         // RFC 9113 §8.1 — "A server sends an HTTP response on the same stream as the request."
         // The opaque move-only token holds that correlation atomically with the request.
+        auto inform(const exchange_token& token, http::response head) -> http::detail::operation<void> {
+            token.check_owner(*this);
+            if (!token.valid() || token.handle()->core.closed || token.handle()->core.aborted)
+                throw usage_error("http/2: inactive exchange");
+            if (ctx_.core.connection_error)
+                std::rethrow_exception(ctx_.core.connection_error);
+            http::detail::validate_inform(head);
+            http::detail::prepare_response(head, *token.handle()->core.decoded.method);
+            std::array<char, 3> status;
+            auto fields = http::detail::response_fields(head, status, detail::make_nv);
+            auto id = token.handle()->core.id;
+            detail::check(nghttp2_submit_headers(session_.get(), NGHTTP2_FLAG_NONE, id, nullptr, fields.data(), fields.size(), nullptr), "submit_headers");
+            co_await runtime_.flush();
+        }
+
         template <body_stream Body> auto respond(exchange_token token, http::response head, Body& body) -> http::detail::operation<void> {
+            if (is_informational(head.status))
+                throw usage_error("http/2: respond requires a final status");
             if (!token.valid())
                 throw usage_error("http/2: invalid exchange token");
             // A token minted by another server must not respond on this
@@ -87,7 +104,8 @@ export namespace http::v2 {
             token.check_owner(*this);
             auto stream = token.take_handle();
             if (stream->core.closed || stream->core.aborted)
-                co_return;
+                detail::throw_stream_abort(*stream);
+            http::detail::prepare_response(head, *stream->core.decoded.method);
             if (ctx_.core.connection_error)
                 std::rethrow_exception(ctx_.core.connection_error);
             // RFC 9110 §15.2 / §15.3.5 / §15.4.5 — "A 1xx response is terminated by
@@ -116,11 +134,14 @@ export namespace http::v2 {
         // separately (responses carry no embedded body).
         template <body_stream Body>
         auto push(const exchange_token& associated, http::request req, http::response res, Body& body) -> http::detail::operation<void> {
+            if (is_informational(res.status))
+                throw usage_error("http/2: push requires a final status");
             if (!associated.valid())
                 throw usage_error("http/2: invalid exchange token");
             associated.check_owner(*this);
             if (associated.handle()->core.closed || associated.handle()->core.aborted)
-                co_return;
+                detail::throw_stream_abort(*associated.handle());
+            http::detail::prepare_response(res, req.method);
             auto associated_stream_id = associated.handle()->core.id;
             // RFC 9113 §6.8 — "Receivers of a GOAWAY frame MUST NOT open additional
             // streams on the connection" — a promised stream is a new stream, so a
@@ -150,6 +171,7 @@ export namespace http::v2 {
 
             auto promised = std::make_shared<detail::stream_data<Queue>>();
             promised->core.id = promised_stream_id;
+            promised->core.complete = true;
             ctx_.core.streams[promised_stream_id] = promised;
 
             // RFC 9113 §8.4.2 — "The client never sends a frame with the END_STREAM flag set for a
@@ -193,17 +215,8 @@ export namespace http::v2 {
         template <body_stream Body>
         auto send_response(std::shared_ptr<detail::stream_data<Queue>> sd, http::response head, Body& body) -> http::detail::operation<void> {
             auto stream_id = sd->core.id;
-            // RFC 9113 §8.3.2 — ":status" holds an RFC 9110 §15 status code,
-            // which http::status cannot leave the 100-599 range of.
-            std::vector<nghttp2_nv> nva;
-            auto status_str = std::format("{}", head.status.code());
-            // RFC 9113 §8.3.2 — "For HTTP/2 responses, a single ':status' pseudo-header field is
-            // defined that carries the HTTP status code field (see Section 15 of [HTTP]). This
-            // pseudo-header field MUST be included in all responses, including interim responses;
-            // otherwise, the response is malformed (Section 8.1.1)."
-            nva.push_back(detail::make_nv(":status", status_str));
-            for (auto& h : head.fields)
-                nva.push_back(detail::make_nv(h.name, h.value));
+            std::array<char, 3> status;
+            auto nva = http::detail::response_fields(head, status, detail::make_nv);
 
             auto binding = detail::bind_outbound_body(body);
 
@@ -214,7 +227,7 @@ export namespace http::v2 {
             // deferred before the first explicit resume.
             co_await runtime_.flush();
 
-            co_await detail::stream_outbound_body(runtime_, session_.get(), ctx_, stream_id, std::move(sd), *binding.state, *binding.bridge, false);
+            co_await detail::stream_outbound_body(runtime_, session_.get(), ctx_, stream_id, std::move(sd), *binding.state, *binding.bridge);
         }
 
         S& transport_;

@@ -60,7 +60,7 @@ def main():
     parser.add_argument("--warmup", type=positive, default=200)
     parser.add_argument("--seconds", type=float, default=2.0, help="target duration used to calibrate each condition")
     parser.add_argument("--samples", type=positive, default=5)
-    parser.add_argument("--protocols", nargs="+", choices=("h1", "h2", "h3"), default=["h1", "h2", "h3"])
+    parser.add_argument("--protocols", nargs="+", choices=("h1", "h2", "h3"), default=["h1", "h2"])
     parser.add_argument("--interfaces", nargs="+", choices=("coroutine", "execution"), default=["coroutine", "execution"])
     parser.add_argument("--timeout-seconds", type=positive, default=180)
     parser.add_argument("--build-label", default="Release")
@@ -76,7 +76,7 @@ def main():
     binaries = {}
     for item in args.binaries:
         backend, separator, path = item.partition("=")
-        if not separator or backend not in ("epoll", "uring", "iocp", "ioring", "kqueue") or backend in binaries:
+        if not separator or backend not in ("asio", "epoll", "uring", "iocp", "ioring", "kqueue") or backend in binaries:
             parser.error("each backend must name one binary")
         binaries[backend] = Path(path).resolve()
         if not binaries[backend].is_file():

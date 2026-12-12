@@ -133,6 +133,7 @@ export using ::nghttp3_conn_read_stream;
 export using ::nghttp3_conn_resume_stream;
 export using ::nghttp3_conn_set_stream_user_data;
 export using ::nghttp3_conn_shutdown;
+export using ::nghttp3_conn_submit_info;
 export using ::nghttp3_conn_submit_request;
 export using ::nghttp3_conn_submit_response;
 export using ::nghttp3_conn_submit_shutdown_notice;

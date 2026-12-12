@@ -14,6 +14,7 @@ export namespace http::v1 {
 
         // Transport reads and body staging use one fixed buffer size per parser /
         // stream operation.
+        // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): constant cannot overflow
         inline constexpr std::size_t io_buffer_size = 8 * 1024;
 
         // Where llhttp paused inside a message. The parser stops at the headers/body

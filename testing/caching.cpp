@@ -314,6 +314,18 @@ namespace httpant::testing {
             expect(updated->response_time == instant(2'003));
         };
 
+        "304_replaces_field_groups_and_rechecks_storage"_test = [] {
+            auto request = basic_get("/metadata");
+            auto entry = http::plan_storage(http::cache_kind::shared, request, response_with("max-age=60"), instant(1), instant(2)).value();
+            http::response update{.status = 304, .fields = {{"vary", "accept"}, {"Vary", "accept-language"}, {"cache-control", "max-age=120"}}};
+            auto refreshed = http::update_stored_entry(entry, update, instant(3), instant(4)).value();
+            expect(http::count_headers(refreshed.stored.fields, "vary") == 2_u);
+            update.fields.insert(update.fields.begin(), http::header{"Cache-Control", "private"});
+            expect(!http::update_stored_entry(entry, update, instant(3), instant(4)).has_value());
+            update.fields.front().value = "no-store";
+            expect(!http::update_stored_entry(entry, update, instant(3), instant(4)).has_value());
+        };
+
         "304_update_requires_a_matching_strong_validator"_test = [] {
             // RFC 9111 §4.3.4 — "If none of the initial set contains at least one
             // of the same strong validators, then the cache MUST NOT use the new

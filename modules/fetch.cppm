@@ -86,10 +86,11 @@ export namespace http {
                 if (auto authority = request_authority(head))
                     head.fields.push_back({"host", std::string{*authority}});
         }
-        if (body_size && *body_size != 0 && !find_header(head.fields, "content-length"))
+        if (body_size && *body_size != 0 && !find_header(head.fields, "content-length") && !find_header(head.fields, "transfer-encoding"))
             head.fields.push_back({"content-length", std::to_string(*body_size)});
     }
 
+    // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): constant cannot overflow
     inline constexpr std::size_t default_fetch_limit = 64 * 1024 * 1024;
     struct fetch_options {
         std::size_t body_limit = default_fetch_limit;

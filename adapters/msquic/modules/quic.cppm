@@ -77,12 +77,11 @@ export namespace http::quic {
                     std::optional<std::stop_callback<cancel>> watch;
                     operation(signal* owner, std::stop_token stop, Receiver receiver)
                         : owner(owner), stop(stop), receiver(std::move(receiver)), item(std::make_shared<ticket>()) {
+                        this->required_post = true;
                         item->engine = owner->engine_;
                         item->request = this;
                         this->complete = [](native_io::request& base, std::int64_t, std::error_code error) noexcept {
                             auto& self = static_cast<operation&>(base);
-                            if (self.rejected)
-                                std::terminate();
                             self.watch.reset();
                             if (self.stop.stop_requested())
                                 stdexec::set_stopped(std::move(self.receiver));
@@ -177,9 +176,8 @@ export namespace http::quic {
             struct delivery : native_io::request {
                 std::shared_ptr<state> owner;
                 explicit delivery(std::shared_ptr<state> owner) : owner(std::move(owner)) {
+                    this->required_post = true;
                     this->complete = [](native_io::request& base, std::int64_t, std::error_code error) noexcept {
-                        if (base.rejected)
-                            std::terminate();
                         std::unique_ptr<delivery> self{static_cast<delivery*>(&base)};
                         auto& owner = *self->owner;
                         try {
@@ -447,8 +445,6 @@ export namespace http::quic {
                             streams.erase(stream);
                             break;
                         }
-                    } catch (const std::bad_alloc&) {
-                        std::terminate();
                     } catch (...) {
                         if (!failure)
                             failure = std::current_exception();
@@ -518,6 +514,8 @@ export namespace http::quic {
                 owner->check_open();
                 co_await owner->changed.wait(stop);
             }
+            if (state->write_error)
+                throw http::stream_reset{http::application_error{*state->write_error}};
             if (tx->canceled)
                 throw std::runtime_error("quic: send canceled");
             if (tx->fin && !state->fin_acked)

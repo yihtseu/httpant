@@ -10,6 +10,7 @@ namespace httpant::testing::execution {
             int calls{0};
             int fail_at{1};
             explicit failing_open_factory(int at) : recording_stream_factory(true), fail_at(at) {}
+            // NOLINTNEXTLINE(bugprone-derived-method-shadowing-base-method): test double narrows the overload set on purpose
             auto async_open_unidirectional(std::stop_token stop) -> open_awaiter {
                 if (++calls == fail_at)
                     throw std::runtime_error("open failed");

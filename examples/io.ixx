@@ -72,8 +72,8 @@ export namespace httpant::example {
     namespace detail {
         struct run_result {
             io::io_context* context;
-            std::stop_source stop;
-            std::exception_ptr failure;
+            std::stop_source stop{};
+            std::exception_ptr failure{};
             bool done = false;
             bool stopped = false;
             bool timed_out = false;

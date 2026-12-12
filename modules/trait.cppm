@@ -420,6 +420,7 @@ export namespace http {
             }
 
         public:
+            // NOLINTNEXTLINE(bugprone-forwarding-reference-overload): the awaiter is immovable, this cannot hide a move constructor
             template <typename Sender> explicit sender_awaiter(Sender&& sender) : sender_(std::forward<Sender>(sender)) {}
             // At a boundary that takes its stop token as an argument, that token goes in
             // the receiver's environment instead of the awaiting chain's.
@@ -641,7 +642,42 @@ export namespace http {
         // dispatch_wakeups, which resumes the queued coroutines once the driver has
         // itself suspended. The driver is a child of the endpoint's task_scope, so a
         // woken coroutine cannot free it: closing joins the driver first.
-        template <template <class> class Queue = http::queues::local> using wake_queue = http::queues::buffer<std::coroutine_handle<>, Queue>;
+        class flush_gate {
+            struct waiter {
+                flush_gate& gate;
+                waiter* next{};
+                std::coroutine_handle<> handle{};
+                auto await_ready() noexcept -> bool { return !std::exchange(gate.locked_, true); }
+                void await_suspend(std::coroutine_handle<> h) noexcept {
+                    handle = h;
+                    if (gate.last_)
+                        gate.last_->next = this;
+                    else
+                        gate.first_ = this;
+                    gate.last_ = this;
+                }
+                void await_resume() const noexcept {}
+            };
+            bool locked_{};
+            waiter* first_{};
+            waiter* last_{};
+
+        public:
+            auto lock() noexcept -> waiter { return {*this}; }
+            void unlock() noexcept {
+                if (!first_) {
+                    locked_ = false;
+                    return;
+                }
+                auto* next = first_;
+                first_ = next->next;
+                if (!first_)
+                    last_ = nullptr;
+                next->handle.resume();
+            }
+        };
+
+        template <template <class> class Queue = http::queues::local> struct wake_queue : http::queues::buffer<std::coroutine_handle<>> {};
 
         template <template <class> class Queue> inline thread_local wake_queue<Queue>* active_wake_queue = nullptr;
 
@@ -1145,6 +1181,7 @@ export namespace http {
         [[nodiscard]] auto drained() const -> bool { return offset_ >= size_; }
 
     private:
+        // NOLINTNEXTLINE(bugprone-implicit-widening-of-multiplication-result): constant cannot overflow
         static constexpr std::size_t io_buffer_size = 16 * 1024;
         Body& body_;
         std::unique_ptr<std::byte[]> buffer_{};

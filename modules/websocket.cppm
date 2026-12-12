@@ -25,7 +25,7 @@ export namespace http::websocket {
     struct frame {
         opcode kind = opcode::binary;
         bool final = true;
-        std::vector<std::byte> payload;
+        std::vector<std::byte> payload{};
     };
     using mask = std::array<std::byte, 4>;
 
@@ -135,7 +135,7 @@ export namespace http::websocket {
         if (head.method != method::GET || !field_contains_token(head.fields, "connection", "upgrade") ||
             !detail::equal_name(detail::single(head.fields, "upgrade").value_or(""), "websocket") ||
             detail::single(head.fields, "sec-websocket-version") != std::optional<std::string_view>{"13"} ||
-            !detail::offered(detail::single(head.fields, "sec-websocket-protocol").value_or(""), subprotocol) ||
+            !std::ranges::any_of(find_all_headers(head.fields, "sec-websocket-protocol"), [&](auto line) { return detail::offered(line, subprotocol); }) ||
             detail::single(head.fields, "sec-websocket-extensions"))
             throw failure(1002, "WebSocket handshake was refused");
         return {.status = 101,

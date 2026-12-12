@@ -22,6 +22,7 @@ namespace native_io {
             bool worker = false;
             std::atomic<bool> done{false};
         };
+        // NOLINTNEXTLINE(bugprone-sizeof-container): fixed-size storage, not a container size
         static_assert(sizeof(asio_state) <= sizeof(request::native));
         auto asio_data(request& r) noexcept -> asio_state& { return *std::launder(reinterpret_cast<asio_state*>(r.native.data())); }
         class asio_loop {
@@ -54,24 +55,14 @@ namespace native_io {
         std::vector<handle> closed;
         bool rescan = false;
 #ifndef ASIO_HAS_FILE
-        std::counting_semaphore<> work_ready{0};
-        Queue<request*> work;
-        std::atomic<bool> closing{false};
+        detail::file_work<Queue> work;
         std::vector<std::jthread> workers;
         ~impl() {
-            closing.store(true, std::memory_order_release);
-            work_ready.release(static_cast<std::ptrdiff_t>(workers.size()));
+            work.close();
             workers.clear();
         }
         void run_worker() {
-            for (;;) {
-                work_ready.acquire();
-                request* r;
-                while (!work.try_pop(r)) {
-                    if (closing.load(std::memory_order_acquire))
-                        return;
-                    std::this_thread::yield();
-                }
+            while (auto* r = work.take()) {
                 if (!r->cancelled.load(std::memory_order_acquire) && !r->is_closed()) {
                     iovec buffer{r->buffer, std::min<std::size_t>(r->size, std::numeric_limits<int>::max())};
                     ssize_t result;
@@ -139,7 +130,6 @@ namespace native_io {
                             continue;
                         }
                         track(*r);
-                        work_ready.release();
                         continue;
                     }
 #endif

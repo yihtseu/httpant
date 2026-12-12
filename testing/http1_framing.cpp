@@ -120,6 +120,14 @@ namespace httpant::testing {
             expect(!serialized.contains("content-length:"sv));
             expect(serialized.ends_with("\r\n\r\n"sv));
             expect(!serialized.contains("should-not-be-sent"sv));
+            res.fields.push_back({"content-length", "0"});
+            auto rejected = false;
+            try {
+                static_cast<void>(run_sync(http::v1::serialize(res)));
+            } catch (const http::usage_error&) {
+                rejected = true;
+            }
+            expect(rejected);
         };
 
         // RFC 9112 §7.1 — "chunked-body = *chunk last-chunk trailer-section CRLF";
@@ -239,7 +247,8 @@ namespace httpant::testing {
         // letters." (PATCH is registered by RFC 5789.)
         "http1_parses_all_supported_methods"_test = [] {
             using method_case = std::pair<std::string_view, http::method>;
-            for (auto [token, expected] : std::array<method_case, 5>{
+            for (auto [token, expected] : std::array<method_case, 6>{
+                     method_case{"X-Custom", "X-Custom"},
                      method_case{"GET", http::method::GET},
                      method_case{"HEAD", http::method::HEAD},
                      method_case{"DELETE", http::method::DELETE_},
@@ -404,6 +413,14 @@ namespace httpant::testing {
         // cease sending requests on that connection and close the connection after
         // reading the response message containing the 'close' connection option".
         "http1_client_close_option_ends_the_connection"_test = [] {
+            http1_client_fixture local;
+            local.queue_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            auto request = basic_get("/");
+            request.fields.push_back({"connection", "close"});
+            auto reply = local.issue(std::move(request));
+            expect(read_body_text(reply.body) == "ok"sv);
+            expect(local.client.should_close());
+
             http1_client_fixture fixture;
             fixture.queue_response("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", true);
 
@@ -426,13 +443,15 @@ namespace httpant::testing {
             pipe c2s, s2c;
             mock_stream transport{.input = c2s, .output = s2c};
 
-            push_text(c2s, "GET /first HTTP/1.1\r\nHost: example.com\r\n\r\n"
+            push_text(c2s, "POST /first HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n\r\nbody"
                            "GET /second HTTP/1.1\r\nHost: example.com\r\n\r\n");
 
             http::v1::server<mock_stream> server{transport};
             auto first = run_sync(http::coroutine::receive(server));
             expect(first.head.target == "/first"sv);
-            static_cast<void>(run_sync(drain_body(first.body)));
+            expect(run_sync(first.body.async_read({}, {})) == 0_u);
+            auto content = run_sync(drain_body(first.body));
+            expect(read_body_text(content) == "body"sv);
             // RFC 9112 §9.3 — "In order to remain persistent, all messages on a
             // connection need to have a self-defined message length (i.e., one not
             // defined by closure of the connection)" — the responses carry
@@ -573,10 +592,11 @@ namespace httpant::testing {
             auto request = run_sync(http::coroutine::receive(server));
             expect(request.head.target == "/chat"sv);
             static_cast<void>(run_sync(drain_body(request.body)));
-            expect(server.upgraded());
+            expect(!server.upgraded());
             expect(!server.should_close());
 
             run_sync(http::coroutine::respond(server, std::move(request.token), http::response{.status = 101, .reason = {}, .fields = {}}));
+            expect(server.upgraded());
             expect(server.should_close());
 
             auto threw = false;
@@ -704,6 +724,11 @@ namespace httpant::testing {
                 threw = true;
             }
             expect(threw);
+            pipe input, output;
+            mock_stream transport{input, output};
+            http::v1::client client{transport};
+            expect(throws<http::usage_error>([&] { static_cast<void>(run_sync(http::coroutine::request(client, req, body))); }));
+            expect(output.buffer.empty());
         };
         // RFC 9110 §8.6 — conflicting Content-Length field values make the
         // message framing ambiguous. The buffered send path must reject them

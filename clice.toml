@@ -1,0 +1,16 @@
+# clice configuration for `clice lint` and editors.
+# Relative paths and patterns resolve against this file's directory.
+
+[workers]
+background = 2
+max = 4
+
+# Commands come from the existing debug build; no other build directory is used.
+[[rules]]
+compile_commands = ["build/debug"]
+
+# Build tree, local papers, and wrappers that re-export C library names as is.
+[[rules]]
+patterns = ["build/**", "docs/**", "import/**"]
+lint = false
+background_index = false

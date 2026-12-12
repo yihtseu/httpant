@@ -6,7 +6,6 @@
         "nghttp2",
         "nghttp3",
         "stdexec",
-        "asio",
         "argparse",
         "bext-ut",
         "wolfssl",
@@ -14,5 +13,11 @@
             "name": "liburing",
             "platform": "linux"
         }
-    ]
+    ],
+    "features": {
+        "asio": {
+            "description": "Asio engine, tests and examples",
+            "dependencies": ["asio"]
+        }
+    }
 }

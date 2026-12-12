@@ -41,8 +41,15 @@ target_link_libraries(httpant-imports PUBLIC httpant-stdexec
   llhttp::llhttp_static Nghttp2::nghttp2 nghttp3::nghttp3_static)
 target_compile_definitions(httpant-imports PRIVATE NGHTTP2_NO_SSIZE_T NGHTTP2_STATICLIB NGHTTP3_STATICLIB)
 
-httpant_add_module(httpant-asio asio import/asio.ixx)
-target_link_libraries(httpant-asio PUBLIC asio::asio)
+function(httpant_add_asio)
+  httpant_add_module(httpant-asio asio import/asio.ixx)
+  target_link_libraries(httpant-asio PUBLIC asio::asio)
+  set(HTTPANT_TARGETS ${HTTPANT_TARGETS} PARENT_SCOPE)
+endfunction()
+
+if(HTTPANT_ENABLE_IO AND HTTPANT_IO_BACKEND STREQUAL "asio")
+  httpant_add_asio()
+endif()
 
 ## Protocol
 

@@ -35,9 +35,7 @@ namespace native_io {
         using detail::queue<Queue>::deadline;
         using detail::queue<Queue>::wait_ms;
         int descriptor = -1;
-        std::counting_semaphore<> work_ready{0};
-        Queue<request*> work;
-        std::atomic<bool> closing{false};
+        detail::file_work<Queue> work;
         std::vector<std::jthread> workers;
         impl() {
             descriptor = ::kqueue();
@@ -52,20 +50,14 @@ namespace native_io {
                     throw std::system_error(errno, std::generic_category(), "kqueue wake registration");
 
             } catch (...) {
-                {
-                    closing = true;
-                }
-                work_ready.release(static_cast<std::ptrdiff_t>(workers.size()));
+                work.close();
                 workers.clear();
                 ::close(descriptor);
                 throw;
             }
         }
         ~impl() {
-            {
-                closing = true;
-            }
-            work_ready.release(static_cast<std::ptrdiff_t>(workers.size()));
+            work.close();
             workers.clear();
             ::close(descriptor);
         }
@@ -76,14 +68,7 @@ namespace native_io {
             }
         }
         void run_worker() {
-            for (;;) {
-                work_ready.acquire();
-                request* r;
-                while (!work.try_pop(r)) {
-                    if (closing.load(std::memory_order_acquire))
-                        return;
-                    std::this_thread::yield();
-                }
+            while (auto* r = work.take()) {
                 if (!r->cancelled.load(std::memory_order_acquire) && !r->is_closed()) {
                     iovec buffer{r->buffer, std::min<std::size_t>(r->size, std::numeric_limits<int>::max())};
                     ssize_t result;
@@ -260,7 +245,8 @@ namespace native_io {
                 }
                 if (ready) {
                     disarm(r);
-                    result = (fd.revents & POLLIN && r.events & 1 ? 1 : 0) | (fd.revents & POLLOUT && r.events & 2 ? 2 : 0) | (fd.revents & POLLERR ? 4 : 0);
+                    result = (fd.revents & (POLLIN | POLLHUP) && r.events & 1 ? 1 : 0) | (fd.revents & POLLOUT && r.events & 2 ? 2 : 0) |
+                             (fd.revents & (POLLERR | POLLNVAL) || ((fd.revents & POLLHUP) && !(r.events & 1)) ? 4 : 0);
                     break;
                 }
                 if (!(r.events & 3) && s.filter)
@@ -318,7 +304,6 @@ namespace native_io {
                             continue;
                         }
                         track(*r);
-                        work_ready.release();
                     } else {
                         if (r->file != invalid_handle) {
                             auto flags = ::fcntl(static_cast<int>(r->file), F_GETFL);

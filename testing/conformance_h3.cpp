@@ -606,6 +606,9 @@ namespace httpant::testing {
             auto incoming = run_sync(std::move(receive));
             static_cast<void>(run_sync(drain_body(incoming.body)));
 
+            run_sync(http::coroutine::inform(pair.server, incoming.token, http::response{.status = 103}));
+            route_writes_to(pair.server_transport, pair.client_transport);
+            expect(!client_request.done());
             auto body = make_body("must not be sent");
             run_sync(http::coroutine::respond(pair.server, std::move(incoming.token), http::response{.status = 204, .reason = {}, .fields = {}}, body));
             auto response_writes = pair.server_transport.take_writes();
@@ -696,6 +699,17 @@ namespace httpant::testing {
             expect(threw);
         };
 
+        "http3_control_reset_fails_pending_receive"_test = [] {
+            h3_gated_pair pair;
+            auto receive = http::coroutine::receive(pair.server);
+            receive.start();
+            pair.server_transport.feed_reset(2, 0x010c);
+            expect(receive.done());
+            expect(pair.server_transport.closes.size() == 1_u);
+            expect(pair.server_transport.closes.at(0).value == 0x104u);
+            expect(throws<http::protocol_error>([&] { static_cast<void>(run_sync(std::move(receive))); }));
+        };
+
         // Internal machinery test: a respond parked on its FIN acknowledgement
         // completes when the connection fails. RFC 9114 §7.2.4 — "If an endpoint
         // receives a second SETTINGS frame on the control stream, the endpoint
@@ -723,8 +737,13 @@ namespace httpant::testing {
             pair.server_transport.feed(2, duplicate_settings, false);
 
             expect(respond.done());
-            if (respond.done())
+            auto failed = false;
+            try {
                 run_sync(std::move(respond));
+            } catch (const http::protocol_error& failure) {
+                failed = failure.info().scope == http::error_scope::connection && std::holds_alternative<http::close_connection>(failure.action());
+            }
+            expect(failed);
         };
 
         // Internal machinery test: a respond parked on its FIN acknowledgement
@@ -758,12 +777,13 @@ namespace httpant::testing {
             pair.server_transport.feed_reset(0, 0x010c);
 
             expect(respond.done());
-            auto completed = false;
-            if (respond.done()) {
+            auto cancelled = false;
+            try {
                 run_sync(std::move(respond));
-                completed = true;
+            } catch (const http::protocol_error& failure) {
+                cancelled = failure.info().condition == http::error_condition::stream_reset && std::get<http::reset_stream>(failure.action()).code == 0x010c;
             }
-            expect(completed);
+            expect(cancelled);
 
             // The reset surfaces on the exchange's read side as the typed stream
             // error with the peer's error code; the connection survives it.
@@ -874,6 +894,10 @@ namespace httpant::testing {
             respond.start();
             expect(!respond.done());
             expect(!pair.server_transport.writes.empty() && pair.server_transport.writes.back().fin);
+            auto& acks = pair.server_transport.pending_acks;
+            std::ranges::reverse(acks);
+            expect(pair.server_transport.release_next_ack());
+            expect(!respond.done());
             while (pair.server_transport.release_next_ack()) {
             }
             expect(respond.done());

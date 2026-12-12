@@ -86,6 +86,19 @@ export namespace http::execution {
     };
     inline constexpr receive_t receive{};
 
+    struct inform_t {
+        template <typename Server, typename Token> auto operator()(Server& server, Token& token, http::response head) const {
+            return http::defer([&server, &token, head = std::move(head)]() mutable { return server.inform(token, std::move(head)); });
+        }
+        template <typename Server> auto operator()(Server& server) const { return detail::bound_operation<inform_t, Server>{server}; }
+        template <stdexec::sender Sender, typename Server> auto operator()(Sender&& sender, Server& server) const {
+            return stdexec::let_value(std::forward<Sender>(sender), [&server](auto& token, http::response& head) {
+                return inform_t{}(server, token, std::move(head)) | stdexec::then([&token] { return std::move(token); });
+            });
+        }
+    };
+    inline constexpr inform_t inform{};
+
     struct respond_t {
         template <typename Server, typename Token, http::body_stream Body>
             requires detail::respondable<Server, Token, Body>

@@ -42,8 +42,9 @@ active-request registration and resource-close scanning remain separate.
 
 HTTP/2 and HTTP/3 `client<S, Queue>` / `server<S, Queue>` use
 `http::queues::local<T>` by default. This unsynchronized queue also supplies
-their session state, receive queues, body chunks, deferred wakes, and flush
-waiters. A QUIC transport is just another `http::stream_factory`. The reference MsQuic
+their session state, receive queues and body chunks. Internal wakeups use a
+dedicated queue and flush waiters link directly into the writer's queue.
+A QUIC transport is just another `http::stream_factory`. The reference MsQuic
 adapter under `adapters/msquic` supplies `http::quic::connection<Queue, Local>`
 and `stream<Queue, Local>`; the core `httpant` package neither links nor
 depends on MsQuic.
@@ -106,7 +107,7 @@ For example, configure Linux with
 An installed package keeps the backend it was built with. A consumer that
 adds httpant as a subproject selects its own with `HTTPANT_IO_BACKEND`, set
 before httpant's `CMakeLists.txt` runs; the same platform choices apply.
-Asio and liburing (on Linux) are plain dependencies in `vcpkg.json`.
+The top-level build selects the `asio` manifest feature for the Asio backend, tests and examples.
 
 `http::io::net::io_context::mechanism()` reports the selection. `async_receive_from` completes with a byte count and
 source endpoint; an empty UDP datagram is a successful message.
@@ -297,6 +298,10 @@ in-tree `mock_stream_factory` and needs no MsQuic at all.
 
 ### HTTP throughput and p99
 
+The bundled HTTP example and the runner default to HTTP/1.1 and HTTP/2.
+Select `--protocols h3` for binaries with HTTP/3 support. Pass `asio=PATH`
+to measure the Asio backend.
+
 [The HTTP measurement runner](bench/http.py) accepts existing Release binaries
 and records five verified samples per protocol/interface condition. It
 calibrates request count toward two seconds per sample, with a 1,000-request
@@ -401,8 +406,8 @@ fragments return. A 4096-byte control succeeds on 127.0.0.2, which routes throug
 Linux lo. Earlier 127.0.0.1 network results include the mirrored path and are
 excluded from the current Linux network results. The failed controls and
 earlier backend timeouts remain recorded. macOS/BSD
-runtime measurements have not been collected. The CI matrix also builds the
-protocol on macOS and Windows and the io engine on Linux and macOS. Build
+runtime measurements have not been collected. CI builds the protocol and each platform's
+I/O backends on Linux, macOS and Windows. A separate Linux job runs the MsQuic tests. Build
 dependencies with the same toolchain as Httpant.
 
 Options: `HTTPANT_BUILD_TESTS` and `HTTPANT_ENABLE_TLS` (default `ON` at top
@@ -410,9 +415,8 @@ level), `HTTPANT_BUILD_EXAMPLES`, `HTTPANT_BUILD_BENCHMARKS` and
 `HTTPANT_ENABLE_IO` (default `OFF`). Every dependency
 comes from vcpkg at the microsoft/vcpkg baseline in `vcpkg-configuration.json`
 through `cmake/toolchain.cmake`, which writes the triplet for the host and
-standard library into the build directory. The protocol needs llhttp, nghttp2, nghttp3 and
-stdexec; the engine adds liburing on Linux, and TLS, tests and examples add
-Asio, wolfSSL and Boost.UT. `cmake/dependencies.cmake` finds them for this build
+standard library into the build directory. The protocol needs llhttp, nghttp2, nghttp3,
+stdexec and wolfSSL. The `uring` backend links liburing on Linux. Tests use Boost.UT. `cmake/dependencies.cmake` finds them for this build
 and for the installed package alike; nghttp2 and liburing install no CMake
 package, so `cmake/FindNghttp2.cmake` and `cmake/FindLiburing.cmake` import
 them.
@@ -422,7 +426,9 @@ them.
 Wrap your own backend (asio, wolfSSL, MsQuic, ...) with Httpant's
 transport concepts: HTTP/1.1 and HTTP/2 use a stop-aware `byte_stream`;
 HTTP/3 uses a `stream_factory` that opens and accepts QUIC
-streams. The application selects the transport and owns connection lifetimes,
+streams. Each HTTP/3 write reports a final acknowledgement for all accepted bytes or an error.
+HTTP/1.1 accepts up to 64 KiB per incoming start line and header section combined.
+The application selects the transport and owns connection lifetimes,
 caching, and cookies. The optional native QUIC factory is described above.
 
 A sender-based byte stream can be passed through the borrowed
@@ -439,7 +445,7 @@ auto reply = co_await http::coroutine::fetch(client, head);
 
 Both interfaces use concrete, typed client and server objects. Their shared
 protocol operations are named members (`start`, `close`, `request`, `receive`,
-`respond`); each interface owns and completes its operations independently.
+`inform`, `respond`). Each interface owns and completes its operations independently.
 
 - **Coroutine interface** (`http::coroutine`): lazy, move-only `http::task<T>`
   values with stop propagation. Promise-aware `as_awaitable` supports direct
@@ -450,7 +456,7 @@ protocol operations are named members (`start`, `close`, `request`, `receive`,
   values also provide a bound pipeable form, such as
   `stdexec::just(head) | http::execution::request(client)`.
 
-`start`, `close`, `request`, `receive`, `respond`, `read`, `fetch`, and `upgrade`
+`start`, `close`, `request`, `receive`, `inform`, `respond`, `read`, `fetch`, and `upgrade`
 exist on both interfaces. `scoped` and `with_scope` manage coroutine lifetimes.
 The shared protocol algorithms use internal C++ coroutine frames. The execution
 interface owns those frames as sender operation states; the coroutine interface
@@ -561,10 +567,12 @@ completion ordering
 resumptions for one connection must be marshalled onto one serialized
 context so nghttp3/QPACK have a sole mutator.
 
-Exchange correlation is move-only and opaque: servers receive an exchange
-token next to each request and move it into `respond` — no stream IDs, no
-`last_*` accessors. H2 GOAWAY boundaries derive from the exchanges
-delivered; H3 shutdown flushes GOAWAY before closing the factory with
+Servers receive a move-only exchange token with each request. Pass it by
+reference to `inform(server, token, head)` for interim responses such as 103.
+The pipeable sender takes a token and response head and returns the token.
+Move the token into `respond` for the final response or an HTTP/1.1 101 switch.
+H2 GOAWAY boundaries derive from the exchanges delivered. H3 shutdown
+flushes GOAWAY before closing the factory with
 `H3_NO_ERROR`.
 
 Failures come in three kinds:
