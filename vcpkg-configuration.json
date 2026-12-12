@@ -1,6 +1,6 @@
 {
-    "default-registry": {
-        "kind": "builtin",
-        "baseline": "177e8175121536d414f405ed8b3099b325a42638"
-    }
+  "default-registry": {
+    "kind": "builtin",
+    "baseline": "9eec002df1cd109f8f104cd966a763daf9751489"
+  }
 }
