@@ -97,6 +97,7 @@ export namespace http::v3 {
         template <template <class> class Queue = http::queues::local> struct outbound_body_state {
             http::detail::body_length length{};
             std::vector<std::byte> data{};
+            std::stop_source source{};
             bool terminated{false};
             bool eof{false};
             bool fin_acknowledged{false};
@@ -137,6 +138,7 @@ export namespace http::v3 {
             std::stop_source reader{};
             std::stop_source writer{};
             bool writing{};
+            bool write_stopped{};
             std::uint64_t remaining{};
             std::deque<std::vector<std::byte>> retained{};
             std::size_t acknowledged{};
@@ -226,6 +228,7 @@ export namespace http::v3 {
 
         template <template <class> class Queue> inline void terminate_outbound_body(outbound_body_state<Queue>& body) {
             body.terminated = true;
+            body.source.request_stop();
             body.resume_ack_waiter();
         }
 

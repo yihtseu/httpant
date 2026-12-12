@@ -33,6 +33,8 @@ export namespace http {
         }
 
         inline void prepare_response(response& head, method m) {
+            if (head.status.empty())
+                throw usage_error("missing response status");
             if (!prepare_fields(head.fields, false))
                 throw usage_error("invalid response field");
             if (auto length = find_header(head.fields, "content-length")) {

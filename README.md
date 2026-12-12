@@ -300,23 +300,23 @@ in-tree `mock_stream_factory` and needs no MsQuic at all.
 
 ### HTTP throughput and p99
 
-The bundled HTTP example and the runner default to HTTP/1.1 and HTTP/2.
-Select `--protocols h3` for binaries with HTTP/3 support. Pass `asio=PATH`
-to measure the Asio backend.
+The bundled HTTP example and the runner measure HTTP/1.1 and HTTP/2.
+Use `--protocols h1` or `--protocols h2` to select one protocol. Pass
+`asio=PATH` to measure the Asio backend.
 
 [The HTTP measurement runner](bench/http.py) accepts existing Release binaries
 and records five verified samples per protocol/interface condition. It
 calibrates request count toward two seconds per sample, with a 1,000-request
 minimum. Successful samples are reused only when the binary, arguments,
-environment metadata, certificate, and evidence hashes match.
+environment metadata, and evidence hashes match.
 
 ```sh
 python3 bench/http.py --build-dir build/debug --binaries epoll=build/debug/http-example-epoll uring=build/debug/http-example-uring --compiler 'Clang 23.1.2 (xclang 23.1.2.10)'
 ```
 
 For Windows binaries, pass `iocp=PATH` and `ioring=PATH` instead. A WSL controller
-can launch native `.exe` files; the runner converts credential paths and takes
-`--windows-version` as execution-environment metadata. It performs no builds.
+can launch native `.exe` files. The runner takes `--windows-version` as
+execution-environment metadata. It performs no builds.
 
 Measured October 26, 2026 (Asia/Taipei), on a Ryzen 7 9800X3D with 16 logical
 CPUs: Linux/WSL2 kernel `6.18.33.2-microsoft-standard-WSL2` for epoll/io_uring,
@@ -429,7 +429,11 @@ Wrap your own backend (asio, wolfSSL, MsQuic, ...) with Httpant's
 transport concepts: HTTP/1.1 and HTTP/2 use a stop-aware `byte_stream`;
 HTTP/3 uses a `stream_factory` that opens and accepts QUIC
 streams. Each HTTP/3 write reports a final acknowledgement for all accepted bytes or an error.
+Streams can expose `write_stop_token()` returning a `std::stop_token` to interrupt
+a pending request body read when the peer sends STOP_SENDING between writes.
 HTTP/1.1 accepts up to 64 KiB per incoming start line and header section combined.
+With `Expect: 100-continue`, the HTTP/1.1 client waits for a 100 response
+before uploading. The caller controls the deadline through cancellation.
 The application selects the transport and owns connection lifetimes,
 caching, and cookies. The optional native QUIC factory is described above.
 

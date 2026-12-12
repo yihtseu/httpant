@@ -163,14 +163,14 @@ export namespace http::v2 {
                 co_await write_pending();
             }
 
-            void discard_push(std::int32_t id, std::size_t remaining, bool closed) noexcept {
+            void discard_response(std::int32_t id, std::size_t remaining, bool closed) noexcept {
                 if (context_.core.connection_error || scope_.stop_requested())
                     return;
                 try {
                     if (remaining)
-                        check(nghttp2_session_consume_connection(session_.get(), remaining), "discard push body");
+                        check(nghttp2_session_consume_connection(session_.get(), remaining), "discard response body");
                     if (!closed)
-                        check(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL), "cancel push");
+                        check(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, id, NGHTTP2_CANCEL), "cancel response");
                     scope_.spawn(flush_credit());
                 } catch (...) {
                     fail_connection(std::current_exception());

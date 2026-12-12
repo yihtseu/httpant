@@ -67,6 +67,11 @@ namespace httpant::testing {
             expect(*set_cookie == "a=b"sv);
         };
 
+        "response_status_requires_three_digits"_test = [] {
+            expect(!http::status::parse("0200"));
+            expect(throws<http::usage_error>([] { static_cast<void>(run_sync(http::v1::serialize(http::response{.status = http::status{}}))); }));
+        };
+
         "response_reason_phrase_defaults"_test = [] {
             // RFC 9110 §15.1 — "The reason phrases listed here are only
             // recommendations -- they can be replaced by local equivalents or left

@@ -166,7 +166,7 @@ export namespace http::v3 {
                                 if (ctx.peer_max_push_id && value < *ctx.peer_max_push_id)
                                     throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "MAX_PUSH_ID decreased");
                                 ctx.peer_max_push_id = value;
-                            } else if (!ctx.is_client) {
+                            } else {
                                 throw make_frame_error(ctx, conn, NGHTTP3_H3_ID_ERROR, "CANCEL_PUSH for unknown push");
                             }
                             consumed += header + length;

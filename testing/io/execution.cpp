@@ -242,7 +242,12 @@ namespace {
         success(transfer);
         auto [count, source, written] = *transfer.value;
         require(count == sent.size() && written == sent.size() && source == first.local_endpoint() && received == sent, "IPv6 datagram send and receive");
+        auto late = io::async_read_some(peer, io::buffer(received));
         peer.close();
+        auto eof = run(context, io::async_read_some(client, io::buffer(received)));
+        success(eof);
+        require(std::get<0>(*eof.value) == 0, "unused sender must release the socket on close");
+        require(run(context, std::move(late)).error == std::errc::operation_canceled, "a closed socket rejects deferred reads");
         require(!peer.is_open() && peer.native_handle() == native_io::invalid_handle, "close clears the socket handle");
     }
 

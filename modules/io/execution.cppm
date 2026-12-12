@@ -60,7 +60,7 @@ export namespace http::io::net {
             std::uint64_t offset = 0;
             native_io::socket_address address{};
             std::chrono::steady_clock::time_point deadline{};
-            std::shared_ptr<handle_state> keepalive{};
+            std::weak_ptr<handle_state> owner{};
         };
         template <class Sequence, class Buffer>
         concept buffer_sequence = requires(const Sequence& sequence) {
@@ -105,7 +105,7 @@ export namespace http::io::net {
                 R receiver;
                 detail::resource<Queue> resource;
                 Finish finish;
-                std::shared_ptr<handle_state> keepalive;
+                std::weak_ptr<handle_state> owner;
                 bool oversized;
                 struct on_stop {
                     op* self;
@@ -114,7 +114,7 @@ export namespace http::io::net {
                 using token = stdexec::stop_token_of_t<stdexec::env_of_t<R>>;
                 std::optional<stdexec::stop_callback_for_t<token, on_stop>> watch;
                 op(R r, sender source) noexcept(std::is_nothrow_move_constructible_v<R>)
-                    : receiver(std::move(r)), resource(source.spec.resource), finish(std::move(source.finish)), keepalive(std::move(source.spec.keepalive)),
+                    : receiver(std::move(r)), resource(source.spec.resource), finish(std::move(source.finish)), owner(std::move(source.spec.owner)),
                       oversized(source.spec.oversized) {
                     this->kind = source.spec.kind;
                     this->file = source.spec.file;
@@ -127,11 +127,11 @@ export namespace http::io::net {
                     this->offset = source.spec.offset;
                     this->address = source.spec.address;
                     this->deadline = source.spec.deadline;
-                    this->lifetime_closed = keepalive ? &keepalive->closed : nullptr;
-                    this->lifetime = keepalive;
                     this->complete = [](native_io::request& request, std::int64_t value, std::error_code error) noexcept {
                         auto& self = static_cast<op&>(request);
                         self.watch.reset();
+                        self.lifetime_closed = nullptr;
+                        self.lifetime.reset();
                         auto receiver = std::move(self.receiver);
                         if (!self.rejected && self.cancelled.load(std::memory_order_acquire) && (error || value < 0)) {
                             stdexec::set_stopped(std::move(receiver));
@@ -192,11 +192,22 @@ export namespace http::io::net {
                             return;
                         }
                     }
+                    if (this->file != native_io::invalid_handle) {
+                        auto state = owner.lock();
+                        if (!state || state->closed.load(std::memory_order_acquire)) {
+                            this->complete(*this, -1, std::make_error_code(std::errc::operation_canceled));
+                            return;
+                        }
+                        this->lifetime_closed = &state->closed;
+                        this->lifetime = std::move(state);
+                    }
                     if constexpr (std::same_as<Finish, relative_timer_result>)
                         this->deadline = std::chrono::steady_clock::now() + finish.delay;
                     try {
                         watch.emplace(stdexec::get_stop_token(stdexec::get_env(receiver)), on_stop{this});
                     } catch (...) {
+                        this->lifetime_closed = nullptr;
+                        this->lifetime.reset();
                         auto failure = std::current_exception();
                         auto target = std::move(receiver);
                         if constexpr (Network)
@@ -377,7 +388,7 @@ export namespace http::io::net {
                                                                              .buffer = into.data(),
                                                                              .size = into.size(),
                                                                              .offset = offset,
-                                                                             .keepalive = state_},
+                                                                             .owner = state_},
                                                                             {}};
         }
         auto write_at(std::span<const std::byte> from, std::uint64_t offset) {
@@ -387,7 +398,7 @@ export namespace http::io::net {
                                                                              .buffer = const_cast<std::byte*>(from.data()),
                                                                              .size = from.size(),
                                                                              .offset = offset,
-                                                                             .keepalive = state_},
+                                                                             .owner = state_},
                                                                             {}};
         }
         void close() noexcept {
@@ -463,7 +474,7 @@ export namespace http::io::net {
         struct access {
             template <class Protocol, template <class> class Queue>
             static auto spec(basic_socket<Protocol, Queue>& socket, native_io::operation kind) noexcept -> specification<Queue> {
-                return {.kind = kind, .resource = socket.resource_, .file = socket.native_handle(), .address = {}, .keepalive = socket.state_};
+                return {.kind = kind, .resource = socket.resource_, .file = socket.native_handle(), .address = {}, .owner = socket.state_};
             }
             template <class Protocol> static auto address(const ip::basic_endpoint<Protocol>& ep) noexcept -> native_io::socket_address {
                 native_io::socket_address a;

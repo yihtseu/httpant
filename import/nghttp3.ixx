@@ -128,6 +128,7 @@ export using ::nghttp3_conn_add_write_offset;
 export using ::nghttp3_conn_bind_control_stream;
 export using ::nghttp3_conn_bind_qpack_streams;
 export using ::nghttp3_conn_block_stream;
+export using ::nghttp3_conn_shutdown_stream_write;
 export using ::nghttp3_conn_close_stream;
 export using ::nghttp3_conn_unblock_stream;
 export using ::nghttp3_conn_del;

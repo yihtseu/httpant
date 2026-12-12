@@ -244,7 +244,10 @@ export namespace http::tls {
         }
         auto native_handle() const -> WOLFSSL* { return state_->session.get(); }
         auto transport() -> Transport& { return state_->transport; }
-        auto handshake(bool server = false, std::string_view protocol = {}) -> http::task<void> {
+        auto handshake(bool server = false, std::string_view protocol = {}) -> http::task<void> { return negotiate(server, std::string{protocol}); }
+
+    private:
+        auto negotiate(bool server, std::string protocol) -> http::task<void> {
             auto s = state_;
             const auto& stop = co_await http::current_stop_token();
             for (;;) {
@@ -265,6 +268,8 @@ export namespace http::tls {
             if (std::string_view{selected, size} != protocol)
                 throw std::runtime_error("unexpected TLS ALPN");
         }
+
+    public:
         auto async_read(std::span<std::byte> bytes, std::stop_token stop = {}) -> http::task<std::size_t> {
             if (bytes.empty())
                 co_return 0;

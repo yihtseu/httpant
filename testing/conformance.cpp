@@ -736,6 +736,15 @@ namespace httpant::testing {
             push_http2_frame(s2c, 0x00, 0x01, 1, std::span<const std::byte>{});
             auto rest = run_sync(response.body.async_read(output, std::stop_token{}));
             expect(rest == 0_u);
+
+            {
+                auto next = http::coroutine::request(client, basic_get("/discard"));
+                next.start();
+                push_http2_frame(s2c, 0x01, 0x04, 3, final_block);
+                auto unread = run_sync(std::move(next));
+                push_http2_frame(s2c, 0x00, 0x00, 3, content);
+            }
+            expect(std::ranges::any_of(parse_h2_client_output(c2s.buffer), [](const auto& frame) { return frame.type == 3 && frame.stream_id == 3; }));
         };
 
         // Internal machinery test: cancellation of a suspended body read is not
@@ -3206,15 +3215,7 @@ namespace httpant::testing {
             expect(transport.shutdowns.front().error.value == h3_message_error);
         };
 
-        // RFC 9114 §7.2.3 — "If the client receives a CANCEL_PUSH frame, that
-        // frame might identify a push ID that has not yet been mentioned by a
-        // PUSH_PROMISE frame due to reordering." The client must tolerate such a
-        // cancellation instead of erroring; only a server's CANCEL_PUSH for an
-        // unmentioned push ID is an H3_ID_ERROR (same section: "If a server
-        // receives a CANCEL_PUSH frame for a push ID that has not yet been
-        // mentioned by a PUSH_PROMISE frame, this MUST be treated as a connection
-        // error of type H3_ID_ERROR").
-        "http3_client_tolerates_cancel_push_for_unknown_push_id"_test = [] {
+        "http3_client_rejects_cancel_push_without_push_credit"_test = [] {
             recording_stream_factory transport{true};
             http::v3::client<recording_stream_factory> client{transport};
             run_sync(http::coroutine::start(client));
@@ -3232,18 +3233,7 @@ namespace httpant::testing {
             transport.announce(3, http::stream_access::receive_only);
             transport.feed(3, std::span<const std::byte>{bytes.data(), bytes.size()}, false);
 
-            // No error is recorded and the connection remains usable: a request
-            // on stream 0 completes normally.
-            http::buffer_body empty;
-            auto request = http::coroutine::request(client, basic_get("/after-cancel"), empty);
-            request.start();
-
-            auto response = make_h3_frame(0x01, make_h3_field_section({{":status", "200"}}));
-            transport.feed(0, response, true);
-
-            auto received = run_sync(std::move(request));
-            expect(received.head.status == 200_u);
-            expect(transport.closes.empty());
+            expect_h3_connection_close([&] { return http::coroutine::request(client, basic_get("/after-cancel")); }, h3_id_error);
         };
 
         // RFC 9114 §7.2.3 — "If a server receives a CANCEL_PUSH frame for a push

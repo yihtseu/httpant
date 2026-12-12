@@ -21,13 +21,6 @@ def positive(value):
     return result
 
 
-def native_path(path, windows):
-    path = path.resolve()
-    if windows and os.name != "nt":
-        return subprocess.check_output(["wslpath", "-w", str(path)], text=True).strip()
-    return str(path)
-
-
 def verify(text, backend, protocol, interface, count, samples, size):
     rows = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
     expected = {"uring": "liburing", "ioring": "windows-io-ring", "kqueue": "kqueue-readv-writev"}.get(backend, backend)
@@ -60,7 +53,7 @@ def main():
     parser.add_argument("--warmup", type=positive, default=200)
     parser.add_argument("--seconds", type=float, default=2.0, help="target duration used to calibrate each condition")
     parser.add_argument("--samples", type=positive, default=5)
-    parser.add_argument("--protocols", nargs="+", choices=("h1", "h2", "h3"), default=["h1", "h2"])
+    parser.add_argument("--protocols", nargs="+", choices=("h1", "h2"), default=["h1", "h2"])
     parser.add_argument("--interfaces", nargs="+", choices=("coroutine", "execution"), default=["coroutine", "execution"])
     parser.add_argument("--timeout-seconds", type=positive, default=180)
     parser.add_argument("--build-label", default="Release")
@@ -89,7 +82,6 @@ def main():
     rows = []
     environment = os.environ.copy()
     environment["TMPDIR"] = str(build)
-    cert, key = build / "quic-cert.pem", build / "quic-key.pem"
 
     for backend, binary in binaries.items():
         windows = binary.suffix.lower() == ".exe"
@@ -103,15 +95,10 @@ def main():
             common = [str(binary), "--protocol", protocol, "--interface", interface,
                       "--bytes", str(args.bytes), "--warmup", str(args.warmup),
                       "--address", address + ":0", "--timeout-seconds", str(args.timeout_seconds)]
-            trust_identity = b""
-            if protocol == "h3":
-                common += ["--cert", native_path(cert, windows), "--key", native_path(key, windows),
-                           "--ca", native_path(cert, windows)]
-                trust_identity = hashlib.sha256(cert.read_bytes()).digest()
 
             def invoke(label, count, samples):
                 invocation = common + ["--requests", str(count), "--samples", str(samples)]
-                identity = hashlib.sha256(json.dumps(invocation).encode() + json.dumps(metadata, sort_keys=True).encode() + trust_identity).hexdigest()
+                identity = hashlib.sha256(json.dumps(invocation).encode() + json.dumps(metadata, sort_keys=True).encode()).hexdigest()
                 name = f"http-{backend}-{protocol}-{interface}-{label}"
                 log = build / (name + ".log")
                 prior = state.get(name, {})
@@ -137,7 +124,7 @@ def main():
             count = max(args.requests, math.ceil(args.requests * args.seconds / pilot[0]["seconds"]))
             clients, evidence, log, reuse = invoke("samples", count, args.samples)
             for row in clients:
-                rows.append(dict(row, **metadata, tls=protocol == "h3", measured_at=evidence["measured_at"],
+                rows.append(dict(row, **metadata, tls=False, measured_at=evidence["measured_at"],
                                  log=str(log), log_sha256=evidence["log_sha256"], reused=reuse,
                                  target_seconds=args.seconds))
             output.write_text("".join(json.dumps(row, ensure_ascii=True) + "\n" for row in rows))

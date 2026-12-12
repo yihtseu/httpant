@@ -269,6 +269,8 @@ namespace httpant::testing {
                 auto await_resume() -> std::size_t {
                     std::erase(transport.pending_acks, this);
                     on_stop.finish();
+                    if (std::exchange(transport.stop_sending, false))
+                        throw http::stream_reset{http::application_error{0x100}};
                     return count;
                 }
             };
@@ -312,6 +314,7 @@ namespace httpant::testing {
                 stream(stream&&) noexcept = default;
                 auto operator=(stream&&) noexcept -> stream& = default;
 
+                auto write_stop_token() const -> std::stop_token { return transport->write_stop.get_token(); }
                 auto identifier() const -> http::stream_identifier { return {static_cast<std::uint64_t>(stream_id)}; }
                 auto access() const -> http::stream_access { return access_; }
                 auto async_read(std::span<std::byte> buf, std::stop_token stop) -> read_awaiter {
@@ -400,6 +403,8 @@ namespace httpant::testing {
             // test releases them.
             bool write_gate_open{true};
             bool ack_gate_open{true};
+            bool stop_sending{};
+            std::stop_source write_stop;
             std::deque<write_awaiter*> pending_writes{};
             std::deque<ack_awaiter*> pending_acks{};
 
@@ -690,6 +695,38 @@ namespace httpant::testing {
                 threw = true;
             }
             expect(threw);
+        };
+
+        "http3_stop_sending_preserves_early_response"_test = [] {
+            for (bool pending : {false, true}) {
+                h3_gated_pair pair;
+                pair.client_transport.ack_gate_open = !pending;
+                async_pipe source, sink;
+                source.push(bytes_of("part"));
+                async_mock_stream body{source, sink};
+                auto head = basic_get("/upload");
+                head.method = http::method::POST;
+                head.fields.push_back({"cookie", "a=1"});
+                head.fields.push_back({"cookie", "b=2"});
+                auto request = http::coroutine::request(pair.client, std::move(head), body);
+                request.start();
+                route_gated_writes_to(pair.client_transport, pair.server_transport);
+                auto incoming = run_sync(http::coroutine::receive(pair.server));
+                expect(http::find_header(incoming.head.fields, "cookie") == "a=1; b=2"sv);
+                run_sync(http::coroutine::respond(pair.server, std::move(incoming.token), http::response{.status = 413}));
+                if (pending) {
+                    pair.client_transport.stop_sending = true;
+                    expect(pair.client_transport.release_next_ack());
+                    route_gated_writes_to(pair.server_transport, pair.client_transport);
+                } else {
+                    route_gated_writes_to(pair.server_transport, pair.client_transport);
+                    pair.client_transport.write_stop.request_stop();
+                }
+                expect(!source.waiter);
+                expect(request.done() >> fatal);
+                auto response = run_sync(std::move(request));
+                expect(response.head.status == 413_u);
+            }
         };
 
         "http3_control_reset_fails_pending_receive"_test = [] {

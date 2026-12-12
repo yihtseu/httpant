@@ -166,6 +166,8 @@ export namespace http::v1 {
             if (is_informational(head.status) && (head.status != 101 || !token.handle()->consumed || token.handle()->request_method == method::CONNECT ||
                                                   !detail::valid_switch(token.handle()->offered, head.fields)))
                 throw usage_error("http/1.1: respond requires a final status or protocol switch");
+            if (parser_.state().http_minor == 0 && find_header(head.fields, "transfer-encoding"))
+                throw usage_error("http/1.0: transfer-encoding forbidden in response");
             auto exchange = token.take_handle();
             if (active_exchange_ != exchange || exchange->responded)
                 throw usage_error("http/1.1: exchange token does not belong to server");

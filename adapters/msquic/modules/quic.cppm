@@ -127,6 +127,7 @@ export namespace http::quic {
             std::uint64_t send_window = 0, outstanding = 0;
             std::uint64_t received = 0, consumed = 0, pending_receive = 0;
             std::optional<std::uint64_t> read_error, write_error;
+            std::stop_source write_stop;
             QUIC_STATUS start_status = QUIC_STATUS_SUCCESS;
             bool started = false, eof = false, fin_queued = false, fin_acked = false, send_closed = false;
             explicit stream_state(state<Queue, Local>* owner) : owner(owner) {}
@@ -454,6 +455,7 @@ export namespace http::quic {
                             break;
                         case kind::write_reset:
                             stream->write_error = item.value;
+                            stream->write_stop.request_stop();
                             break;
                         case kind::fin:
                             stream->send_closed = true;
@@ -549,6 +551,7 @@ export namespace http::quic {
         }
 
     public:
+        auto write_stop_token() const noexcept -> std::stop_token { return state_->write_stop.get_token(); }
         auto identifier() const -> http::stream_identifier { return {state_->id}; }
         auto access() const -> http::stream_access { return state_->access; }
         auto async_read(std::span<std::byte> bytes, std::stop_token stop) -> http::task<std::size_t> {

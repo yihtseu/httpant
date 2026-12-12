@@ -137,7 +137,9 @@ export namespace http::websocket {
         return detail::base64(detail::sha1(std::string{nonce} + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
     }
     inline auto opening_response(const request& head, std::string_view subprotocol) -> response {
-        if (head.method != method::GET || !field_contains_token(head.fields, "connection", "upgrade") ||
+        auto host = detail::single(head.fields, "host");
+        if (!host || host->empty() || !http::detail::is_host_value(*host) || head.method != method::GET ||
+            !field_contains_token(head.fields, "connection", "upgrade") ||
             !detail::equal_name(detail::single(head.fields, "upgrade").value_or(""), "websocket") ||
             detail::single(head.fields, "sec-websocket-version") != std::optional<std::string_view>{"13"} || !detail::offered(head.fields, subprotocol) ||
             detail::single(head.fields, "sec-websocket-extensions"))

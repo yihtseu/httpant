@@ -28,6 +28,8 @@ namespace {
                                              {"sec-websocket-version", "13"},
                                              {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="},
                                              {"sec-websocket-protocol", "other, fughetta-worker.v1"}}};
+            expect(throws<ws::failure>([&] { ws::opening_response(request, "fughetta-worker.v1"); }));
+            request.fields.push_back({"host", "example.com"});
             auto response = ws::opening_response(request, "fughetta-worker.v1");
             expect(nothrow([&] { ws::check_response(response, "dGhlIHNhbXBsZSBub25jZQ==", "fughetta-worker.v1"); }));
             response.fields.push_back({"sec-websocket-accept", "repeated"});

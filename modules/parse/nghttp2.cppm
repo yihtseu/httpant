@@ -395,7 +395,7 @@ export namespace http::v2 {
 
     private:
         void discard() noexcept {
-            if (stream_ && stream_->promise && !stream_->credit_settled && (!stream_->core.closed || !stream_->body.empty())) {
+            if (stream_ && !stream_->core.status_code.empty() && !stream_->credit_settled && (!stream_->core.closed || !stream_->body.empty())) {
                 stream_->credit_settled = true;
                 credit_.discard(stream_->body.remaining(), stream_->core.closed);
             }

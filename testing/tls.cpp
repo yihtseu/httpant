@@ -38,13 +38,15 @@ namespace httpant::testing {
                 return context;
             }
             http::tls::context client_context = client_roots(), server_context = server_identity();
-            http::tls::stream<transport> client{{{incoming, outgoing}, &client_error}, client_context};
-            http::tls::stream<transport> server{{{outgoing, incoming}, &server_error}, server_context};
+            http::tls::stream<transport> client{{{incoming, outgoing}, &client_error}, client_context, "h2"};
+            http::tls::stream<transport> server{{{outgoing, incoming}, &server_error}, server_context, "h2"};
 
             pair() { client.hostname("localhost"); }
             void handshake() {
                 auto accepted = server.handshake(true);
-                auto connected = client.handshake();
+                std::string protocol = "h2";
+                auto connected = client.handshake(false, protocol);
+                protocol[1] = '3';
                 accepted.start();
                 connected.start();
                 expect(accepted.done() && connected.done() >> fatal);

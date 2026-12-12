@@ -79,12 +79,23 @@ export namespace http::v3 {
                                                       outbound_body->eof ? nullptr : outbound_body.get()),
                           "submit_request");
             guard.submitted = true;
+            runtime_.read(shared_stream, false);
 
-            co_await detail::pump_outbound_body(body, *outbound_body, stream_id, conn_.get(), runtime_);
+            {
+                std::stop_token sending;
+                if constexpr (requires { shared_stream->write_stop_token(); })
+                    sending = shared_stream->write_stop_token();
+                std::stop_callback stopped{sending, [this, stream_id] {
+                                               try {
+                                                   runtime_.stop_upload(stream_id);
+                                               } catch (...) {
+                                                   detail::fail_connection(ctx_, std::current_exception());
+                                               }
+                                           }};
+                co_await detail::pump_outbound_body(body, *outbound_body, stream_id, conn_.get(), runtime_);
+            }
             ctx_.core.outbound_bodies.erase(stream_id);
 
-            if (!sd->core.aborted)
-                runtime_.read(shared_stream, false);
             // The header wait ends when the driver resumes it (end of headers,
             // stream close or abort, connection failure) or when the request's
             // own stop token is stopped.

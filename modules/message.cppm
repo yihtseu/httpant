@@ -131,6 +131,8 @@ export namespace http {
         // callback boundary; each protocol wraps the failure in its own error
         // channel.
         [[nodiscard]] static constexpr auto parse(std::string_view token) noexcept -> std::optional<status> {
+            if (token.size() != 3)
+                return std::nullopt;
             std::uint16_t value = 0;
             auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
             if (error != std::errc{} || end != token.data() + token.size())
@@ -948,7 +950,13 @@ export namespace http {
                     scheme = std::move(value);
                 else if (name == ":authority")
                     authority = std::move(value);
-                else if (!name.starts_with(':'))
+                else if (name == "cookie") {
+                    auto first = std::ranges::find(regular, name, &header::name);
+                    if (first == regular.end())
+                        regular.push_back({std::move(name), std::move(value)});
+                    else
+                        first->value.append("; ").append(value);
+                } else if (!name.starts_with(':'))
                     regular.push_back({std::move(name), std::move(value)});
                 return field_disposition::stored;
             }

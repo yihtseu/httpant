@@ -39,27 +39,29 @@ export namespace http::v1 {
             if (response_lifecycle_ && !response_lifecycle_->consumed)
                 throw usage_error("http/1.1: previous response body not consumed");
 
+            http::detail::operation_scope upload;
+            std::stop_source reader;
+            auto stop = co_await current_stop_token();
+            std::stop_callback cancel{stop, [&upload, reader] {
+                                          auto read_stop = reader;
+                                          upload.request_stop();
+                                          read_stop.request_stop();
+                                      }};
+            std::exception_ptr failure;
+            std::exception_ptr write_failure;
+            bool waiting = false;
             try {
-                co_await detail::write_request(transport_, head, body);
+                auto [mode, length] = co_await detail::write_request_head(transport_, head, body);
                 closed_ = http::field_contains_token(head.fields, "connection", "close");
-            } catch (...) {
-                // write_request validates the head before the first byte leaves and
-                // then streams head and body; both stages land here. Once any part
-                // of the request has been written, a failure corrupts the HTTP/1.1
-                // message boundary on this connection, so it is marked closed
-                // unconditionally — a later request() must not append another
-                // request to an already-misaligned byte stream (RFC 9112 §9.6 /
-                // request-smuggling shape).
-                closed_ = true;
-                throw;
-            }
-
-            parser_.begin_message(head.method);
-            // RFC 9110 §15.2 — a client MUST parse one or more 1xx responses before
-            // the final response; each 1xx is terminated by the header section.
-            try {
-                for (;;) {
-                    co_await parser_.read_headers(transport_);
+                auto send = [&] { upload.spawn(send_body(body, mode, length, reader, write_failure)); };
+                if (mode != detail::framing::none) {
+                    waiting = (mode == detail::framing::chunked || length != 0) && field_contains_token(head.fields, "expect", "100-continue");
+                    if (!waiting)
+                        send();
+                }
+                parser_.begin_message(head.method);
+                while (!write_failure) {
+                    co_await http::with_stop(reader.get_token(), parser_.read_headers(transport_));
                     auto status = parser_.state().status_code;
                     // RFC 9110 §15 — "All valid status codes are within the range
                     // of 100 to 599, inclusive." llhttp frames any three-digit
@@ -83,32 +85,33 @@ export namespace http::v1 {
                         throw detail::protocol_violation("http/1.1: invalid protocol switch");
                     if (parser_.upgraded() || !is_informational(status))
                         break;
+                    if (status == 100 && std::exchange(waiting, false))
+                        send();
                     // Skip the (empty) 1xx body to reach the next message.
                     std::array<std::byte, 1024> scratch;
-                    while (co_await parser_.read_body(transport_, scratch, co_await current_stop_token()) != 0) {
+                    while (co_await parser_.read_body(transport_, scratch, reader.get_token()) != 0) {
                     }
                     parser_.begin_message(head.method);
                 }
-            } catch (const protocol_error& failure) {
-                // RFC 9112 §6.3 — "If the sender closes the connection or the
-                // recipient times out before the indicated number of octets are
-                // received, the recipient MUST consider the message to be incomplete
-                // and close the connection." A malformed response leaves the
-                // connection unusable, so the action is an unconditional close.
-                if (failure.info().condition == error_condition::malformed_message) {
-                    closed_ = true;
-                    // The malformed response leaves the connection unusable, so the
-                    // failure is re-scoped from message to connection by its action.
-                    throw protocol_error{failure.info(), close_connection{std::nullopt}, failure.what()};
-                }
-                throw;
             } catch (...) {
-                // A non-protocol failure (transport EOF, I/O error) while reading
-                // the response leaves the parser at an unknown offset inside the
-                // message; the connection can never be reframed, so it is latched
-                // closed exactly like the malformed-message path above.
+                failure = std::current_exception();
+            }
+            if (upload.running() || waiting) {
                 closed_ = true;
-                throw;
+                upload.request_stop();
+            }
+            co_await upload.join();
+            if (write_failure || failure) {
+                closed_ = true;
+                if (write_failure)
+                    std::rethrow_exception(write_failure);
+                try {
+                    std::rethrow_exception(failure);
+                } catch (const protocol_error& error) {
+                    if (error.info().condition == error_condition::malformed_message)
+                        throw protocol_error{error.info(), close_connection{std::nullopt}, error.what()};
+                    throw;
+                }
             }
 
             auto head_out = http::response{
@@ -162,6 +165,20 @@ export namespace http::v1 {
         [[nodiscard]] auto take_pending() -> std::vector<std::byte> { return parser_.take_pending(); }
 
     private:
+        template <body_stream Body>
+        auto send_body(Body& body, detail::framing mode, std::uint64_t length, std::stop_source& reader, std::exception_ptr& failure)
+            -> http::detail::operation<void> {
+            auto stop = co_await current_stop_token();
+            try {
+                co_await detail::stream_body(transport_, body, mode, length, false);
+            } catch (...) {
+                if (!stop.stop_requested()) {
+                    failure = std::current_exception();
+                    reader.request_stop();
+                }
+            }
+        }
+
         S& transport_;
         detail::message_parser<HTTP_RESPONSE> parser_;
         std::shared_ptr<typename response_body::lifecycle> response_lifecycle_{};

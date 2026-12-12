@@ -97,6 +97,8 @@ export namespace http::v1 {
     }
 
     inline auto serialize_head(const response& res, method request_method = method::GET) -> std::vector<std::byte> {
+        if (res.status.empty())
+            throw usage_error("http/1.1: missing response status");
         if (res.status == 101 && detail::upgrade_protocols(res.fields).empty())
             throw usage_error("http/1.1: invalid protocol switch");
         bool tunnel = request_method == method::CONNECT && is_successful(res.status);
@@ -224,7 +226,7 @@ export namespace http::v1 {
         // length, so the message body length is determined by the number of octets
         // received prior to the server closing the connection"). The close-delimited
         // shape is only reachable for responses whose status allows a body and that
-        // carry neither Content-Length nor Transfer-Encoding; write_request refuses
+        // carry neither Content-Length nor Transfer-Encoding; write_request_head refuses
         // the request-side equivalent before the head is emitted.
         template <byte_stream S, body_stream Body>
         inline auto stream_body(S& transport, Body& body, framing f, std::uint64_t content_length, bool close_delimited) -> http::detail::operation<void> {
@@ -313,8 +315,8 @@ export namespace http::v1 {
             return parsed;
         }
 
-        // Assemble a fully buffered message: head bytes followed by the framed body.
-        template <byte_stream S, body_stream Body> inline auto write_request(S& transport, const request& head, Body& body) -> http::detail::operation<void> {
+        template <byte_stream S, body_stream Body>
+        inline auto write_request_head(S& transport, const request& head, Body& body) -> http::detail::operation<std::pair<framing, std::uint64_t>> {
             auto f = request_framing(head);
             if (f == framing::none) {
                 // RFC 9112 §6.3 item 7 — for a request without Content-Length or
@@ -336,7 +338,7 @@ export namespace http::v1 {
             auto data = serialize_head(head);
             auto content_length = (f == framing::content_length) ? content_length_of(head.fields) : 0;
             co_await http::detail::write_all(transport, std::span<const std::byte>{data});
-            co_await stream_body(transport, body, f, content_length, false);
+            co_return std::pair{f, content_length};
         }
 
         template <byte_stream S, body_stream Body> inline auto write_response(S& transport, const response& head, Body& body) -> http::detail::operation<void> {
@@ -385,32 +387,30 @@ export namespace http::v1 {
         // write path, the buffered form can infer a Content-Length for a non-empty body
         // (RFC 9110 §8.6) when the caller supplied neither Content-Length nor
         // Transfer-Encoding.
-        template <body_stream Body> inline auto serialize_request(const request& head, Body& body) -> http::detail::operation<std::vector<std::byte>> {
+        template <body_stream Body> inline auto serialize_request(request head, Body& body) -> http::detail::operation<std::vector<std::byte>> {
             auto body_buf = co_await drain_body(body);
             auto f = request_framing(head);
-            http::request effective = head;
             // RFC 9110 §9.3.8 — TRACE never has content, so no Content-Length is
             // inferred for it.
             if (f == framing::none && head.method != method::TRACE && !body_buf.empty()) {
-                effective.fields.push_back({"content-length", std::to_string(body_buf.size())});
+                head.fields.push_back({"content-length", std::to_string(body_buf.size())});
                 f = framing::content_length;
             }
-            auto content_length = (f == framing::content_length) ? content_length_of(effective.fields) : 0;
-            co_return append_body(serialize_head(effective), f, content_length, body_buf);
+            auto content_length = (f == framing::content_length) ? content_length_of(head.fields) : 0;
+            co_return append_body(serialize_head(head), f, content_length, body_buf);
         }
 
-        template <body_stream Body> inline auto serialize_response(const response& head, Body& body) -> http::detail::operation<std::vector<std::byte>> {
+        template <body_stream Body> inline auto serialize_response(response head, Body& body) -> http::detail::operation<std::vector<std::byte>> {
             if (!status_allows_body(head.status))
                 co_return empty_response(head, method::GET);
             auto body_buf = co_await drain_body(body);
             auto f = response_framing(head);
-            http::response effective = head;
             if (f == framing::none && !body_buf.empty()) {
-                effective.fields.push_back({"content-length", std::to_string(body_buf.size())});
+                head.fields.push_back({"content-length", std::to_string(body_buf.size())});
                 f = framing::content_length;
             }
-            auto content_length = (f == framing::content_length) ? content_length_of(effective.fields) : 0;
-            co_return append_body(serialize_head(effective), f, content_length, body_buf);
+            auto content_length = (f == framing::content_length) ? content_length_of(head.fields) : 0;
+            co_return append_body(serialize_head(head), f, content_length, body_buf);
         }
 
     } // namespace detail
@@ -418,23 +418,23 @@ export namespace http::v1 {
     // Serialize a complete message: the head plus a streamed body framed per the
     // message's Content-Length / Transfer-Encoding (RFC 9112 §6.3, §7.1). Returns a
     // task producing the fully buffered wire bytes.
-    template <body_stream Body> inline auto serialize(const request& req, Body& body) -> http::detail::operation<std::vector<std::byte>> {
-        return detail::serialize_request(req, body);
+    template <body_stream Body> inline auto serialize(request req, Body& body) -> http::detail::operation<std::vector<std::byte>> {
+        return detail::serialize_request(std::move(req), body);
     }
 
-    template <body_stream Body> inline auto serialize(const response& res, Body& body) -> http::detail::operation<std::vector<std::byte>> {
-        return detail::serialize_response(res, body);
+    template <body_stream Body> inline auto serialize(response res, Body& body) -> http::detail::operation<std::vector<std::byte>> {
+        return detail::serialize_response(std::move(res), body);
     }
 
     // Convenience overload for a message without a body.
-    inline auto serialize(const request& req) -> http::detail::operation<std::vector<std::byte>> {
+    inline auto serialize(request req) -> http::detail::operation<std::vector<std::byte>> {
         http::buffer_body empty;
-        co_return co_await detail::serialize_request(req, empty);
+        co_return co_await detail::serialize_request(std::move(req), empty);
     }
 
-    inline auto serialize(const response& res) -> http::detail::operation<std::vector<std::byte>> {
+    inline auto serialize(response res) -> http::detail::operation<std::vector<std::byte>> {
         http::buffer_body empty;
-        co_return co_await detail::serialize_response(res, empty);
+        co_return co_await detail::serialize_response(std::move(res), empty);
     }
 
 } // namespace http::v1

@@ -93,9 +93,35 @@ namespace httpant::testing {
             fixture.queue_response("HTTP/1.1 100 Continue\r\n\r\n"
                                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal");
 
-            auto response = fixture.issue(basic_get("/upload"));
-            expect(response.status == 200_u);
+            auto request = basic_get("/upload");
+            request.method = http::method::POST;
+            request.fields.push_back({"expect", "100-continue"});
+            request.fields.push_back({"content-length", "4"});
+            auto body = make_body("data");
+            auto response = run_sync(http::coroutine::request(fixture.client, std::move(request), body));
+            expect(response.head.status == 200_u);
+            expect(bytes_to_string(fixture.c2s.buffer).ends_with("\r\n\r\ndata"sv));
             expect(read_body_text(response.body) == "final"sv);
+        };
+
+        "early_final_response_stops_upload"_test = [] {
+            for (bool wait : {false, true}) {
+                http1_client_fixture fixture;
+                fixture.queue_response("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+                auto request = basic_get("/upload");
+                request.method = http::method::POST;
+                request.fields.push_back({"content-length", "8"});
+                if (wait)
+                    request.fields.push_back({"expect", "100-continue"});
+                async_pipe input, output;
+                input.push(std::as_bytes(std::span{"part", 4}));
+                async_mock_stream body{input, output};
+                auto result = run_sync(http::coroutine::request(fixture.client, std::move(request), body));
+                expect(result.head.status == 413_u);
+                expect(input.available() == (wait ? 4u : 0u));
+                expect(!input.waiter);
+                expect(fixture.client.should_close());
+            }
         };
 
         // RFC 9110 §9.1 — "Additional methods, outside the scope of this
@@ -331,6 +357,11 @@ namespace httpant::testing {
             http::v1::server<mock_stream> server{transport};
             auto incoming = run_sync(http::coroutine::receive(server));
             expect(incoming.head.target == "/legacy"sv);
+            expect(throws<http::usage_error>([&] {
+                run_sync(
+                    http::coroutine::respond(server, std::move(incoming.token), http::response{.status = 200, .fields = {{"transfer-encoding", "chunked"}}}));
+            }));
+            expect(s2c.buffer.empty());
         };
 
         // RFC 9110 §9.1 — "Additional methods, outside the scope of this

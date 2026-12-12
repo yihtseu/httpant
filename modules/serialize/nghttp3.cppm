@@ -47,7 +47,16 @@ export namespace http::v3 {
         template <body_stream Body, template <class> class Queue>
         inline auto fill_outbound_body(Body& body, outbound_body_state<Queue>& state) -> http::detail::operation<void> {
             std::vector<std::byte> data(body_buffer_limit);
-            auto size = co_await body.async_read(std::span{data}, co_await current_stop_token());
+            auto stop = co_await current_stop_token();
+            std::stop_callback cancel{stop, [&] { state.source.request_stop(); }};
+            std::size_t size;
+            try {
+                size = co_await body.async_read(std::span{data}, state.source.get_token());
+            } catch (...) {
+                if (!state.terminated || stop.stop_requested())
+                    throw;
+                co_return;
+            }
             if (state.terminated)
                 co_return;
             if (size > data.size())

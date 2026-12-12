@@ -269,7 +269,7 @@ export namespace http::v2 {
                 std::int32_t stream_id;
                 static void discard(const void* self, std::size_t n, bool closed) noexcept {
                     auto* target = static_cast<const slot*>(self);
-                    target->engine->discard_push(target->stream_id, n, closed);
+                    target->engine->discard_response(target->stream_id, n, closed);
                 }
                 static auto call(const void* self, std::size_t n) -> http::detail::operation<void> {
                     auto* target = static_cast<const slot*>(self);

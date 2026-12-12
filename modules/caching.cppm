@@ -363,6 +363,10 @@ export namespace http {
         bool invalid_freshness{false};
         std::optional<std::chrono::seconds> max_age;
         std::optional<std::chrono::seconds> shared_max_age;
+
+        [[nodiscard]] auto allows_shared(const headers& fields) const -> bool {
+            return !find_header(fields, "authorization") || public_ || must_revalidate || shared_max_age;
+        }
     };
 
     [[nodiscard]] inline auto parse_request_cache_control(const headers& fields) -> request_cache_control {
@@ -618,8 +622,7 @@ export namespace http {
         if (!is_default_cacheable_status(response.status) && !explicitly_cacheable)
             return std::unexpected{storage_rejection::uncacheable_status};
 
-        if (kind == cache_kind::shared && find_header(request.fields, "authorization") &&
-            !(response_control.public_ || response_control.must_revalidate || response_control.shared_max_age))
+        if (kind == cache_kind::shared && !response_control.allows_shared(request.fields))
             return std::unexpected{storage_rejection::authorization};
         // RFC 9111 §4.1 — "A stored response with a Vary header field value
         // containing a member '*' always fails to match." — multiple Vary field
@@ -707,7 +710,7 @@ export namespace http {
         // fetch here is a deliberate stricter-than-RFC choice: a no-store
         // request bypasses the cache entirely instead of risking reuse of an
         // entry the client declined to keep.
-        if (request_control.no_store || !candidate)
+        if (request_control.no_store || !candidate || candidate->kind != kind)
             return miss();
 
         const auto& entry = *candidate;
@@ -716,12 +719,11 @@ export namespace http {
             !matches_vary(entry, request))
             return miss();
 
-        if (request_control.no_cache)
-            return forward();
         auto response_control = parse_response_cache_control(entry.stored.fields);
-        if ((response_control.no_store && !response_control.must_understand) || (kind == cache_kind::shared && response_control.private_))
+        if ((response_control.no_store && !response_control.must_understand) ||
+            (kind == cache_kind::shared && (response_control.private_ || !response_control.allows_shared(entry.selecting_request.fields))))
             return miss();
-        if (response_control.no_cache)
+        if (request_control.no_cache || response_control.no_cache)
             return forward();
 
         auto age = current_age(entry, now);
@@ -749,6 +751,8 @@ export namespace http {
     }
 
     [[nodiscard]] inline auto make_conditional(const http::request& request, const cache_entry& entry) -> http::request {
+        if (find_header(request.fields, "if-none-match") || find_header(request.fields, "if-modified-since"))
+            return request;
         auto conditional = request;
         if (auto tag = find_header(entry.stored.fields, "etag"))
             conditional.fields.push_back({"if-none-match", std::string(*tag)});

@@ -208,6 +208,10 @@ namespace httpant::testing {
             expect(http::plan_storage(http::cache_kind::private_, request, response, instant(1), instant(2)).has_value());
             auto shared = http::plan_storage(http::cache_kind::shared, request, response, instant(1), instant(2));
             expect(shared.error() == http::storage_rejection::authorization);
+            auto entry = stored(request, response, instant(1), instant(2));
+            expect(http::evaluate_cache_use(http::cache_kind::shared, request, &entry, instant(3)) == http::cache_action::fetch);
+            entry.kind = http::cache_kind::shared;
+            expect(http::evaluate_cache_use(http::cache_kind::shared, request, &entry, instant(3)) == http::cache_action::fetch);
             expect(http::plan_storage(http::cache_kind::shared, request, response_with("public, max-age=60"), instant(1), instant(2)).has_value());
         };
 
@@ -433,6 +437,7 @@ namespace httpant::testing {
             auto entry = stored(
                 request, http::response{.status = 200, .reason = {}, .fields = {{"etag", "\"tag\""}, {"last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"}}});
             auto conditional = http::make_conditional(request, entry);
+            expect(http::make_conditional(conditional, entry).fields.size() == conditional.fields.size());
             expect(http::find_header(conditional.fields, "if-none-match") == "\"tag\""sv);
             expect(http::find_header(conditional.fields, "if-modified-since") == "Sun, 06 Nov 1994 08:49:37 GMT"sv);
         };

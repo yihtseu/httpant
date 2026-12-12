@@ -57,12 +57,11 @@ export namespace http::v3 {
 
         template <template <class> class Queue> inline void close_finished_stream(conn_context<Queue>& ctx, nghttp3_conn* conn, std::int64_t id) {
             auto input = ctx.inputs.find(id);
-            if ((id & 2) || input == ctx.inputs.end() || !input->second.closed || !input->second.fin_acknowledged || input->second.finished)
+            if ((id & 2) || input == ctx.inputs.end() || !input->second.closed || (!input->second.fin_acknowledged && !input->second.write_stopped) ||
+                input->second.finished)
                 return;
             if (auto exchange = ctx.core.streams.find(id); exchange != ctx.core.streams.end() && !exchange->second->core.complete)
                 return; // QPACK can still be decoding a field section received at FIN.
-            // Both QUIC directions have completed: the peer's FIN was read and our
-            // FIN was acknowledged. nghttp3 retains its stream until told it closed.
             input->second.finished = true;
             check(nghttp3_conn_close_stream(conn, id, NGHTTP3_H3_NO_ERROR), "close_stream");
         }
@@ -153,6 +152,25 @@ export namespace http::v3 {
                 co_await close();
             }
 
+            void stop_upload(std::int64_t sid) {
+                auto pos = context_.inputs.find(sid);
+                if (pos == context_.inputs.end() || pos->second.write_stopped)
+                    return;
+                nghttp3_conn_shutdown_stream_write(connection_, sid);
+                auto& input = pos->second;
+                input.write_stopped = true;
+                input.writes.clear();
+                input.retained.clear();
+                auto sender = input.writer;
+                if (auto it = context_.core.outbound_bodies.find(sid); it != context_.core.outbound_bodies.end()) {
+                    auto body = it->second;
+                    terminate_outbound_body(*body);
+                }
+                sender.request_stop();
+                context_.wake_writers();
+                reap_closed_streams();
+            }
+
             void read(stream_pointer stream, bool peer_initiated = true) {
                 auto stream_id = to_stream_id(stream->identifier());
                 streams_[stream_id] = stream;
@@ -234,16 +252,16 @@ export namespace http::v3 {
                     try {
                         co_await write_batch(sid, *stream, data, fin != 0, sid == target ? caller : stop);
                     } catch (const http::stream_reset& reset) {
-                        abandon(sid, reset);
+                        stop_write(sid, reset);
                         if (critical(sid))
                             failure = context_.core.connection_error;
                     } catch (...) {
-                        if (streams_.contains(sid) || !http::detail::is_stopped(std::current_exception()))
+                        if (!write_stopped(sid) && (streams_.contains(sid) || !http::detail::is_stopped(std::current_exception())))
                             failure = std::current_exception();
                     }
                     if (auto input = context_.inputs.find(sid); input != context_.inputs.end())
                         input->second.writing = false;
-                    auto result = nghttp3_conn_unblock_stream(connection_, sid);
+                    auto result = write_stopped(sid) ? 0 : nghttp3_conn_unblock_stream(connection_, sid);
                     if (!context_.writers.empty()) {
                         http::detail::wake_queue<Queue> ready;
                         {
@@ -275,6 +293,8 @@ export namespace http::v3 {
                         co_await wait_for_writer(available, sender.get_token());
                     if (context_.core.connection_error)
                         std::rethrow_exception(context_.core.connection_error);
+                    if (write_stopped(sid))
+                        co_return;
                     if (sender.stop_requested())
                         throw http::stopped{};
                     if (!streams_.contains(sid))
@@ -285,7 +305,7 @@ export namespace http::v3 {
                     auto write = std::make_shared<detail::acknowledgement>(budget, batch.size(), batch.empty());
                     auto result = co_await stream.async_write(batch, write->fin, sender.get_token());
                     co_await std::move(result.buffer_release);
-                    if (!streams_.contains(sid))
+                    if (!streams_.contains(sid) || write_stopped(sid))
                         co_return;
                     if (!write->fin && result.accepted == 0)
                         throw usage_error("transport: stream write made no progress");
@@ -341,7 +361,7 @@ export namespace http::v3 {
                         reap_closed_streams();
                     }
                 } catch (const http::stream_reset& reset) {
-                    abandon(sid, reset);
+                    stop_write(sid, reset);
                 } catch (...) {
                     if (!sender.stop_requested() && !scope_.stop_requested() && streams_.contains(sid))
                         fail_connection(context_, std::current_exception());
@@ -371,6 +391,19 @@ export namespace http::v3 {
                 }
             }
 
+            bool write_stopped(std::int64_t sid) const {
+                auto input = context_.inputs.find(sid);
+                return input != context_.inputs.end() && input->second.write_stopped;
+            }
+
+            void stop_write(std::int64_t sid, const http::stream_reset& reset) {
+                if (!context_.is_client || (sid & 2)) {
+                    abandon(sid, reset);
+                    return;
+                }
+                stop_upload(sid);
+            }
+
             void abandon(std::int64_t sid, const http::stream_reset& reset) {
                 if (critical(sid)) {
                     auto error = make_frame_error(context_, connection_, NGHTTP3_H3_CLOSED_CRITICAL_STREAM, "critical stream reset");
@@ -382,6 +415,11 @@ export namespace http::v3 {
                     return;
                 if (nghttp3_conn_close_stream(connection_, sid, reset.error_code.value) != 0 || context_.core.outbound_bodies.contains(sid))
                     mark_stream_closed(context_, sid, reset.error_code.value);
+                release_input(sid);
+            }
+
+            void release_input(std::int64_t sid) {
+                context_.deferred_consumption.erase(sid);
                 auto input = context_.inputs.extract(sid);
                 if (!input.empty())
                     input.mapped().writer.request_stop();
@@ -443,15 +481,9 @@ export namespace http::v3 {
                         // request through mark_stream_closed (delivered by
                         // nghttp3_conn_close_stream in record_stream_error).
                         if (!context_.is_client) {
-                            // The failed request stream is never delivered to
-                            // receive() (it rethrows the queued failure), so no
-                            // body_reader will ever release its stream_data: drop the
-                            // ctx.streams entry (and its buffered body / decoded
-                            // fields) here. The transport handle stays in streams_
-                            // and is reaped by reap_closed_streams once the stream
-                            // closes, preserving that function's early-release
-                            // behavior for the handle.
                             context_.core.streams.erase(stream_id);
+                            streams_.erase(stream_id);
+                            release_input(stream_id);
                             context_.server_stream_failures.push_back(failure);
                             context_.core.receive_waiter.resume();
                         }
@@ -556,6 +588,8 @@ export namespace http::v3 {
                         context_.inputs.erase(input);
                         return true;
                     }
+                    if (auto pos = context_.inputs.find(entry.first); pos != context_.inputs.end() && pos->second.writing)
+                        return false;
                     close_finished_stream(context_, connection_, entry.first);
                     auto it = context_.core.streams.find(entry.first);
                     auto input = context_.inputs.find(entry.first);

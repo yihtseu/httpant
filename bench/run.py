@@ -20,7 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIOS = ("post", "timer", "tcp", "udp", "file")
-TEST_PATTERN = "^(io$|execution$|http-h[12]-|io-bench-smoke$)"
+TEST_PATTERN = r"^(httpant\.io\.(native|execution)$|http-h[12]-|io-bench-smoke$)"
 
 
 def positive(value):

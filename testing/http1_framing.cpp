@@ -20,7 +20,9 @@ namespace httpant::testing {
                 .fields = {{"host", "localhost"}},
             };
 
-            auto serialized = bytes_to_string(run_sync(http::v1::serialize(req)));
+            auto pending = http::v1::serialize(req);
+            req.target = "/changed";
+            auto serialized = bytes_to_string(run_sync(std::move(pending)));
             expect(serialized.starts_with("GET / HTTP/1.1\r\n"sv));
             expect(serialized.contains("host: localhost\r\n"sv));
             expect(serialized.ends_with("\r\n\r\n"sv));
